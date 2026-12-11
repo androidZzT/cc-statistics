@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/desktop_now.png" width="480" alt="cc-statistics macOS App" style="border-radius: 16px;">
   <h1>cc-statistics</h1>
-  <p><strong>The only AI coding tracker that unifies Claude Code, Gemini CLI, Codex CLI, and Cursor — in one native macOS app.</strong></p>
+  <p><strong>Track Claude Code, Gemini CLI, Codex CLI, Cursor and Antigravity CLI in one native macOS app.</strong></p>
   <p><em>Track every token, cost, and session across all your AI tools. 100% local. Zero dependencies.</em></p>
 
   <p>
@@ -42,6 +42,7 @@ Most tools only answer this for Claude Code. cc-statistics answers it for all fo
 |---|:---:|:---:|:---:|:---:|
 | **Claude Code** | ✅ | ✅ | ✅ | ✅ |
 | **Gemini CLI** | ✅ | ❌ | ❌ | ❌ |
+| **Antigravity CLI** | ✅ | ❌ | ❌ | ❌ |
 | **Codex CLI** | ✅ | ❌ | ❌ | ❌ |
 | **Cursor** | ✅ | ❌ | ❌ | ❌ |
 | **Native macOS App** | ✅ | ❌ | ❌ | ❌ |
@@ -68,7 +69,7 @@ Most tools only answer this for Claude Code. cc-statistics answers it for all fo
 ## 🚀 Features
 
 ### 🌐 4-Platform Unified View
-> Claude Code · Gemini CLI · Codex CLI · Cursor — switch between platforms or aggregate all four into a single report. Each source is read entirely from local files; no API keys, no accounts, no network requests.
+> Claude Code · Gemini CLI · Codex CLI · Cursor · Antigravity CLI — switch between platforms or aggregate them into a single report. Each source is read entirely from local files; no API keys, no accounts, no network requests.
 
 ### 🖥️ Native macOS Menu Bar App
 > Pre-built SwiftUI binary — launch with `cc-stats-app` and it lives in your menu bar permanently. Shows Claude logo + today's token count + estimated cost at a glance. Turns **red** when you hit your daily usage quota. Right-click to switch display modes. Global hotkey `Cmd+Shift+C` opens the full dashboard from anywhere.
@@ -185,7 +186,7 @@ Most tools only answer this for Claude Code. cc-statistics answers it for all fo
 ### Prerequisites
 
 - Python 3.10+
-- At least one of: Claude Code CLI, Gemini CLI, Codex CLI, or Cursor installed and used
+- At least one supported tool installed and used: Claude Code CLI, Gemini CLI, Codex CLI, Cursor, or Antigravity CLI
 
 ### 3 steps
 
@@ -195,6 +196,7 @@ uv tool install cc-statistics   # or: pipx install cc-statistics
 
 # 2. Run your first report (all platforms, last 7 days)
 cc-stats --all --since 7d
+cc-stats --source agy --all   # Analyze Antigravity CLI sessions
 
 # 3. Launch macOS menu bar app (macOS only)
 cc-stats-app
@@ -257,9 +259,12 @@ All data is read from local files. Nothing is sent over the network.
 |--------|-----------|
 | Claude Code | `~/.claude/projects/<project>/<session>.jsonl` |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/<session>.json` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` |
 | Codex CLI | `~/.codex/sessions/*.jsonl` |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` |
 | Git Changes | `git log --numstat` in project directory |
+
+Antigravity uses one local JSONL transcript per conversation, with the full transcript preferred when available. Workspace attribution uses the first local workspace in the conversation index. Token counts come from the transcript, and Gemini 4 cost estimates use standard API rates. Steps without model attribution contribute to token totals only.
 
 ### Path Overrides (Cross-Platform / Testing)
 
@@ -270,6 +275,7 @@ Set these environment variables to read source data from custom locations. Use p
 | `CC_STATS_CLAUDE_PROJECTS_DIR` | Claude Code project log directory |
 | `CC_STATS_CODEX_HOME` | Codex home; `sessions/` is read below it |
 | `CC_STATS_GEMINI_HOME` | Gemini home; `tmp/*/chats/` is read below it |
+| `CC_STATS_AGY_HOME` | Antigravity CLI home containing `brain/` and `conversation_summaries.db` |
 
 ---
 

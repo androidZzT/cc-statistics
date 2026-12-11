@@ -789,6 +789,7 @@ button{cursor:pointer}
             <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
             <option value="gemini">Gemini CLI</option>
+            <option value="agy">Antigravity CLI</option>
             <option value="cursor">Cursor</option>
           </select>
         </label>
@@ -1035,7 +1036,7 @@ function renderProjectSelect(){
     o.value=p.dir_name;
     o.dataset.source=p.source||'';
     const parts=String(p.display_name||p.dir_name).split(/[\\/]/);
-    const tag=p.source==='cursor'?' · Cursor':p.source==='gemini'?' · Gemini':p.source==='codex'?' · Codex':p.source==='claude'?' · Claude':'';
+    const tag=p.source==='cursor'?' · Cursor':p.source==='gemini'?' · Gemini':p.source==='agy'?' · Antigravity CLI':p.source==='codex'?' · Codex':p.source==='claude'?' · Claude':'';
     o.textContent=parts.slice(-1)[0]+tag+' ('+p.session_count+')';
     sel.appendChild(o);
   });

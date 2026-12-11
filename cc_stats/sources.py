@@ -1,4 +1,4 @@
-"""Unified session source registry for Claude, Codex, and Gemini."""
+"""Unified session source registry."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from pathlib import Path
 
 from cc_stats.parser import (
     Session,
+    agy_projects,
+    find_agy_sessions,
     find_cursor_sessions,
     find_codex_sessions,
     find_codex_sessions_by_keyword,
@@ -21,12 +23,16 @@ from cc_stats.parser import (
 )
 
 
+AGY_DISPLAY_NAME = "Antigravity CLI"
+
+
 class SourceKind(str, Enum):
     ALL = "all"
     CLAUDE = "claude"
     CODEX = "codex"
     GEMINI = "gemini"
     CURSOR = "cursor"
+    AGY = "agy"
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,10 @@ def codex_home() -> Path:
 
 def gemini_home() -> Path:
     return _env_path("CC_STATS_GEMINI_HOME", Path.home() / ".gemini")
+
+
+def agy_home() -> Path:
+    return _env_path("CC_STATS_AGY_HOME", Path.home() / ".gemini" / "antigravity-cli")
 
 
 def cursor_state_db() -> Path:
@@ -82,6 +92,8 @@ def normalize_source(source: SourceKind | str | None) -> SourceKind:
     value = str(source).strip().lower()
     if value in {"claude-code", "claude_code"}:
         value = SourceKind.CLAUDE.value
+    if value in {"antigravity", "antigravity-cli"}:
+        value = SourceKind.AGY.value
     try:
         return SourceKind(value)
     except ValueError as exc:
@@ -92,7 +104,7 @@ def normalize_source(source: SourceKind | str | None) -> SourceKind:
 def active_sources(source: SourceKind | str | None = None) -> tuple[SourceKind, ...]:
     normalized = normalize_source(source)
     if normalized == SourceKind.ALL:
-        return (SourceKind.CLAUDE, SourceKind.CODEX, SourceKind.GEMINI, SourceKind.CURSOR)
+        return tuple(kind for kind in SourceKind if kind != SourceKind.ALL)
     return (normalized,)
 
 
@@ -114,6 +126,8 @@ def collect_session_files(
                     find_gemini_sessions(gemini_home_dir=gemini_home()),
                     project_dir,
                 ))
+        elif kind == SourceKind.AGY:
+            files.extend(_collect_agy_files(project_dir=project_dir))
         elif kind == SourceKind.CURSOR:
             cursor_files = find_cursor_sessions(cursor_state_db_path=cursor_state_db())
             if project_dir is None:
@@ -135,6 +149,8 @@ def collect_session_files_by_keyword(
             files.extend(find_codex_sessions_by_keyword(keyword, codex_home_dir=codex_home()))
         elif kind == SourceKind.GEMINI:
             files.extend(find_gemini_sessions_by_keyword(keyword, gemini_home_dir=gemini_home()))
+        elif kind == SourceKind.AGY:
+            files.extend(_collect_agy_files(keyword=keyword))
         elif kind == SourceKind.CURSOR:
             files.extend(_find_cursor_sessions_by_keyword(keyword))
     return list(dict.fromkeys(files))
@@ -189,7 +205,8 @@ def parse_file(path: Path) -> Session:
 def parse_sessions(path: Path) -> list[Session]:
     if path.name == "state.vscdb":
         return parse_cursor_sessions(path)
-    return [parse_session_file(path)]
+    session = parse_session_file(path)
+    return [session] if session.source != SourceKind.AGY.value or session.messages else []
 
 
 @dataclass
@@ -218,6 +235,23 @@ def _filter_sessions_by_project(paths: list[Path], project_dir: Path) -> list[Pa
     return results
 
 
+def _collect_agy_files(project_dir: Path | None = None, keyword: str | None = None) -> list[Path]:
+    home = agy_home()
+    files = find_agy_sessions(home)
+    if not files or (project_dir is None and keyword is None):
+        return files
+    projects = agy_projects(home)
+    if project_dir is not None:
+        target = _normalized_path(project_dir)
+        matching_ids = {
+            cid for cid, project in projects.items() if _normalized_path(Path(project)) == target
+        }
+    else:
+        needle = keyword.lower() if keyword else ""
+        matching_ids = {cid for cid, project in projects.items() if needle in project.lower()}
+    return [path for path in files if path.parents[2].name in matching_ids]
+
+
 def _find_cursor_sessions_by_keyword(keyword: str) -> list[Path]:
     keyword_lower = keyword.lower()
     db_files = find_cursor_sessions(cursor_state_db_path=cursor_state_db())
@@ -241,6 +275,8 @@ def _project_key(path: Path, session: Session, source: SourceKind) -> str:
         return path.parent.name
     if session.project_path:
         return session.project_path
+    if source == SourceKind.AGY:
+        return AGY_DISPLAY_NAME
     return str(path.parent)
 
 

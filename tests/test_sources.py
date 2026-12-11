@@ -366,3 +366,94 @@ def test_env_overrides_do_not_require_real_home_data(tmp_path: Path, monkeypatch
 
     assert collect_session_files() == []
     assert list_projects() == []
+
+
+def test_agy_uses_one_transcript_and_counts_native_usage(tmp_path: Path, monkeypatch, capsys) -> None:
+    from cc_stats.analyzer import analyze_session
+    from cc_stats.cli import main
+    from cc_stats.exporter import find_and_export
+    from cc_stats_web.server import _get_stats
+
+    _set_source_homes(monkeypatch, tmp_path)
+    home = tmp_path / "agy-home"
+    project = tmp_path / "project with spaces"
+    project.mkdir()
+    monkeypatch.setenv("CC_STATS_AGY_HOME", str(home))
+    monkeypatch.setattr("cc_stats.cli._check_update_hint", lambda: None)
+    monkeypatch.setattr("cc_stats.cli._trigger_background_check", lambda: None)
+
+    logs = home / "brain" / "session-one" / ".system_generated" / "logs"
+    short = logs / "transcript.jsonl"
+    full = logs / "transcript_full.jsonl"
+    start = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+             "created_at": "2026-12-01T12:00:00Z", "content": "write a greeting"}
+    response = {
+        "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+        "created_at": "2026-12-01T12:00:02.123456789Z", "model": "gemini-4-neon-high",
+        "input_tokens": 25, "cache_read_tokens": 250, "output_tokens": 12,
+        "tool_calls": [None, {
+            "name": "write_file", "args": {"Path": "hello.py", "Content": "print('hi')\n"},
+        }, {
+            "name": "edit_file", "args": json.dumps({
+                "Path": "hello.py", "Edits": [{"Target": "print('hi')", "Replacement": "print('hey')"}],
+            }),
+        }],
+    }
+    _write_jsonl(short, [start, response])
+    _write_jsonl(full, [
+        start,
+        {**start, "source": "SYSTEM"},
+        {**start, "created_at": "2026-12-01"},
+        response,
+        {**response, "status": "RUNNING"},
+        {"type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE",
+         "created_at": "2026-12-01T12:00:03Z", "input_tokens": 1, "output_tokens": True},
+        {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": "2026-12-01T12:00:04Z"},
+    ])
+    with full.open("ab") as f:
+        f.write(b'[]\n\xff\n{"type":')
+
+    db = sqlite3.connect(home / "conversation_summaries.db")
+    try:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+        db.execute("INSERT INTO conversation_summaries VALUES (?, ?)",
+                   ("session-one", json.dumps([project.as_uri()])))
+        db.commit()
+    finally:
+        db.close()
+
+    assert collect_session_files() == [full]
+    assert collect_session_files("agy", project_dir=project) == [full]
+    assert collect_session_files_by_keyword("with spaces", source="antigravity") == [full]
+    assert collect_session_files("gemini") == []
+    listed = list_projects("agy")
+    assert [(p.source, p.key, p.session_count) for p in listed] == [(SourceKind.AGY, str(project), 1)]
+
+    session = parse_file(full)
+    assert session.session_id == "session-one"
+    stats = analyze_session(session, include_git=False)
+    assert stats.user_message_count == 1
+    assert stats.tool_call_counts == {"Write": 1, "Edit": 1}
+    assert (stats.total_added, stats.total_removed) == (2, 1)
+    assert stats.token_usage.total == 288
+    assert stats.token_by_model["gemini-4-neon-high"].cache_read_input_tokens == 250
+    assert stats.token_by_model["agy-unknown"].input_tokens == 1
+
+    web = _get_stats(project_dir_name=str(project), source="agy")
+    assert web["session_count"] == 1
+    assert web["user_message_count"] == 1
+    assert web["token_by_model"][0]["cost"] == round((25 * 3 + 250 * 0.15 + 12 * 15) / 1_000_000, 4)
+    assert "Antigravity CLI 对话记录" in find_and_export("session-one", source=SourceKind.AGY)
+
+    main(["--source", "agy", "--list"])
+    assert "Antigravity CLI" in capsys.readouterr().out
+    main(["--source", "agy", "--all"])
+    assert "gemini-4-neon-high" in capsys.readouterr().out
+    full.unlink()
+    assert collect_session_files("agy") == [short]
+    startup_log = logs.parents[2] / "startup-only" / ".system_generated" / "logs" / short.name
+    _write_jsonl(startup_log, [{**start, "type": "SYSTEM_MESSAGE"}])
+    assert parse_sessions(startup_log) == []
+    assert sum(project.session_count for project in list_projects("agy")) == 1
+    main(["--source", "agy", "--all", "--last", "1"])
+    assert "gemini-4-neon-high" in capsys.readouterr().out

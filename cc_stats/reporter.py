@@ -12,7 +12,7 @@ from .pricing import (
     estimate_cost_from_token_by_model,
     match_model_pricing,
 )
-from .sources import collect_session_files, parse_file
+from .sources import AGY_DISPLAY_NAME, SourceKind, collect_session_files, parse_file
 
 
 def _match_pricing(model: str) -> Pricing:
@@ -82,7 +82,7 @@ def _daily_token_and_cost(
     return day_usage, day_cost
 
 
-def generate_report(period: str = "week") -> str:
+def generate_report(period: str = "week", *, source: SourceKind | None = None) -> str:
     """生成周报或月报 Markdown
 
     Args:
@@ -103,8 +103,8 @@ def generate_report(period: str = "week") -> str:
     start_str = since.astimezone().strftime("%Y-%m-%d")
     end_str = now.astimezone().strftime("%Y-%m-%d")
 
-    # 收集所有会话（Claude + Codex + Gemini）
-    session_files: list[Path] = collect_session_files()
+    platform = AGY_DISPLAY_NAME if source == SourceKind.AGY else "AI Coding"
+    session_files: list[Path] = collect_session_files(source=source)
     session_files.sort(key=lambda f: f.stat().st_mtime)
 
     all_stats: list[SessionStats] = []
@@ -113,6 +113,8 @@ def generate_report(period: str = "week") -> str:
     for f in session_files:
         try:
             session = parse_file(f)
+            if session.source == SourceKind.AGY.value and not session.messages:
+                continue
             stats = analyze_session(session)
             if stats.end_time and stats.end_time < since:
                 continue
@@ -128,7 +130,7 @@ def generate_report(period: str = "week") -> str:
             continue
 
     if not all_stats:
-        return f"# Claude Code {title} ({start_str} ~ {end_str})\n\n> 该时段无会话数据。\n"
+        return f"# {platform} {title} ({start_str} ~ {end_str})\n\n> 该时段无会话数据。\n"
 
     merged = merge_stats(all_stats) if len(all_stats) > 1 else all_stats[0]
     cost = _estimate_cost(merged)
@@ -164,7 +166,7 @@ def generate_report(period: str = "week") -> str:
 
     # 生成 Markdown
     lines = [
-        f"# Claude Code {title}",
+        f"# {platform} {title}",
         f"",
         f"**{start_str} ~ {end_str}**",
         f"",

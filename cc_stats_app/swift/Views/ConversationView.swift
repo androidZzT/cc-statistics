@@ -60,9 +60,11 @@ private enum ConversationSessionSource: Sendable {
     case claudeCode
     case codex
     case gemini
+    case agy
     case unknown
 
     static func infer(from session: Session) -> ConversationSessionSource {
+        if AgyParser.conversationID(for: session.filePath) != nil { return .agy }
         let path = session.filePath.lowercased()
         if path.contains("/.codex/") { return .codex }
         if path.contains("/.gemini/") { return .gemini }
@@ -75,6 +77,7 @@ private enum ConversationSessionSource: Sendable {
         case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
         case .gemini: return "Gemini CLI"
+        case .agy: return "Antigravity CLI"
         case .unknown: return L10n.assistant
         }
     }
@@ -84,6 +87,7 @@ private enum ConversationSessionSource: Sendable {
         case .claudeCode: return "Claude"
         case .codex: return "Codex"
         case .gemini: return "Gemini"
+        case .agy: return "Antigravity"
         case .unknown: return L10n.assistant
         }
     }
@@ -93,6 +97,7 @@ private enum ConversationSessionSource: Sendable {
         case .claudeCode: return "Claude"
         case .codex: return "Codex"
         case .gemini: return "Gemini"
+        case .agy: return "Antigravity"
         case .unknown: return "AI"
         }
     }
@@ -102,6 +107,7 @@ private enum ConversationSessionSource: Sendable {
         case .claudeCode: return "sparkles"
         case .codex: return "chevron.left.forwardslash.chevron.right"
         case .gemini: return "diamond"
+        case .agy: return "sparkle"
         case .unknown: return "cpu"
         }
     }
@@ -110,7 +116,7 @@ private enum ConversationSessionSource: Sendable {
         switch self {
         case .claudeCode: return Theme.purple
         case .codex: return Theme.green
-        case .gemini: return Theme.cyan
+        case .gemini, .agy: return Theme.cyan
         case .unknown: return Theme.purple
         }
     }
@@ -120,6 +126,7 @@ private enum ConversationSessionSource: Sendable {
         case .claudeCode: return "claude"
         case .codex: return "codex"
         case .gemini: return "gemini"
+        case .agy: return "agy"
         case .unknown: return "ai"
         }
     }
@@ -168,7 +175,7 @@ private enum ConversationSummaryRunner {
                 "--sandbox", "read-only",
                 "-",
             ]
-        case .gemini, .unknown:
+        case .gemini, .agy, .unknown:
             throw ConversationSummaryError.unsupportedSource
         }
 
@@ -1430,6 +1437,8 @@ struct ConversationView: View {
             return ("claude --resume \(shellQuote(session.sessionName))", "claude --resume")
         case .codex:
             return ("codex resume \(shellQuote(codexSessionID(from: session)))", "codex resume")
+        case .agy:
+            return ("agy --conversation \(shellQuote(session.sessionName))", "agy --conversation")
         case .gemini, .unknown:
             return nil
         }

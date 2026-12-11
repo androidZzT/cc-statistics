@@ -5,8 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .parser import Message, Session
-from .sources import collect_session_files, parse_file
+from .parser import Session, agy_transcript_home
+from .sources import AGY_DISPLAY_NAME, SourceKind, collect_session_files, parse_file
 
 
 def _extract_text(content) -> str:
@@ -57,7 +57,10 @@ def export_session(session: Session, include_tools: bool = False) -> str:
                 pass
             break
 
-    lines.append(f"# Claude Code 对话记录")
+    is_agy = session.source == SourceKind.AGY.value
+    platform = AGY_DISPLAY_NAME if is_agy else "Claude Code"
+    assistant = "Antigravity" if is_agy else "Claude"
+    lines.append(f"# {platform} 对话记录")
     lines.append(f"")
     if start_ts:
         lines.append(f"**时间:** {start_ts}")
@@ -94,7 +97,7 @@ def export_session(session: Session, include_tools: bool = False) -> str:
         elif msg.role == "assistant":
             model = msg.model or ""
             model_suffix = f" ({model})" if model else ""
-            lines.append(f"### Claude{model_suffix}{time_suffix}")
+            lines.append(f"### {assistant}{model_suffix}{time_suffix}")
             lines.append(f"")
             lines.append(text)
             lines.append(f"")
@@ -106,7 +109,7 @@ def export_session(session: Session, include_tools: bool = False) -> str:
 
 
 def find_and_export(keyword: str, output: str | None = None,
-                    include_tools: bool = False) -> str | None:
+                    include_tools: bool = False, *, source: SourceKind | None = None) -> str | None:
     """查找会话并导出
 
     Args:
@@ -114,13 +117,13 @@ def find_and_export(keyword: str, output: str | None = None,
         output: 输出文件路径（None 则输出到 stdout）
         include_tools: 是否包含工具调用
     """
-    # 搜索所有会话（Claude + Codex + Gemini）
-    all_files: list[Path] = collect_session_files()
+    all_files: list[Path] = collect_session_files(source=source)
 
     # 先按 session ID 前缀匹配
     matched = None
     for f in all_files:
-        if f.stem.startswith(keyword):
+        session_id = f.parents[2].name if agy_transcript_home(f) is not None else f.stem
+        if session_id.startswith(keyword):
             matched = f
             break
 

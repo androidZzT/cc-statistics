@@ -25,7 +25,8 @@ from cc_stats.analyzer import (
     merge_stats,
 )
 from cc_stats.pricing import match_model_pricing
-from cc_stats.sources import collect_session_files, list_projects, parse_file, parse_sessions
+from cc_stats.parser import agy_metadata_files, agy_projects, agy_transcript_home
+from cc_stats.sources import AGY_DISPLAY_NAME, collect_session_files, list_projects, parse_file, parse_sessions
 
 _web_dir = os.path.join(os.path.dirname(__file__), "web")
 
@@ -61,7 +62,9 @@ _PROJECTS_CACHE: dict[str, _ProjectsCacheEntry] = {}
 
 def _session_files_signature(files: list[Path]) -> tuple[tuple[str, int | None, int | None], ...]:
     signature = []
-    for path in files:
+    agy_homes = {home for path in files if (home := agy_transcript_home(path)) is not None}
+    metadata = [path for home in sorted(agy_homes) for path in agy_metadata_files(home)]
+    for path in [*files, *metadata]:
         try:
             stat = path.stat()
             signature.append((str(path), stat.st_mtime_ns, stat.st_size))
@@ -75,6 +78,7 @@ def _cache_source_key(source: str | None) -> str:
         os.environ.get("CC_STATS_CLAUDE_PROJECTS_DIR", ""),
         os.environ.get("CC_STATS_CODEX_HOME", ""),
         os.environ.get("CC_STATS_GEMINI_HOME", ""),
+        os.environ.get("CC_STATS_AGY_HOME", ""),
         os.environ.get("CC_STATS_CURSOR_STATE_DB", ""),
         os.environ.get("CC_STATS_CURSOR_USER_DIR", ""),
         os.environ.get("HOME", ""),
@@ -351,18 +355,18 @@ def _collect_session_files(project_dir_name=None, source: str | None = None):
 
     filtered = []
     for f in files:
+        if (agy_home := agy_transcript_home(f)) is not None:
+            project = agy_projects(agy_home).get(f.parents[2].name, AGY_DISPLAY_NAME)
+            if project == project_dir_name:
+                filtered.append(f)
+            continue
         try:
             sessions = _parse_sessions_from_file(f)
         except Exception:
             continue
-        if any(session.project_path == project_dir_name for session in sessions):
+        if any(_session_matches_project(session, f, project_dir_name) for session in sessions):
             filtered.append(f)
             continue
-        if (
-            any(session.source == "claude" for session in sessions)
-            and f.parent.name == project_dir_name
-        ):
-            filtered.append(f)
     return filtered
 
 
@@ -373,7 +377,7 @@ def _parse_session_file(f):
 
 def _parse_sessions_from_file(f):
     """Parse one source entry into one or more sessions."""
-    if getattr(f, "name", "") == "state.vscdb":
+    if getattr(f, "name", "") == "state.vscdb" or agy_transcript_home(f) is not None:
         return parse_sessions(f)
     return [_parse_session_file(f)]
 
@@ -398,6 +402,8 @@ def _session_matches_project(session, path, project_dir_name) -> bool:
         return True
     if session.project_path == project_dir_name:
         return True
+    if session.source == "agy" and not session.project_path:
+        return project_dir_name == AGY_DISPLAY_NAME
     return session.source == "claude" and path.parent.name == project_dir_name
 
 

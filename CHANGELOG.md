@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.0] - 2026-12-11
+
+### Added
+- Read Antigravity CLI (`agy`) sessions from local transcripts in the CLI, web dashboard, and macOS app.
+- Add `cc-stats --source agy` and include Antigravity in all-source reports.
+- Estimate known Gemini 4 model costs using standard API rates and count cached input separately.
+
+### Fixed
+- Keep large session logs out of the macOS first batch when smaller logs are available.
+- Stop canceled refreshes from reading logs in the background or publishing stale results.
+
 ## [1.1.4] - 2026-10-21
 
 ### Performance

@@ -4,6 +4,47 @@
 import Foundation
 
 extension StatsViewModel {
+    static func testFirstPaintPrioritizesSmallFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        func file(_ name: String, size: UInt64) throws -> String {
+            let path = directory.appendingPathComponent(name)
+            try Data().write(to: path)
+            let handle = try FileHandle(forWritingTo: path)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: size)
+            return path.path
+        }
+
+        let largest = try file("largest", size: 400 * 1024 * 1024)
+        let large = try file("large", size: 20 * 1024 * 1024)
+        let small = try file("small", size: 512)
+        let (first, deferred) = firstPaintBatches([largest, small, large])
+        precondition(first == [small] && deferred == [largest, large], "Small batches should also defer large logs")
+
+        let (fallback, pending) = firstPaintBatches([largest, large])
+        precondition(fallback == [large] && pending == [largest], "Start with the smallest file when all logs are large")
+        print("First paint: large logs are deferred until after the initial result")
+    }
+
+    static func testDiskTaskCancellation() async {
+        let scan = Task {
+            await runDiskTask(priority: .utility) {
+                let deadline = Date().addingTimeInterval(2)
+                while !Task.isCancelled && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                return Task.isCancelled
+            }
+        }
+        scan.cancel()
+        let canceled = await scan.value
+        precondition(canceled, "Canceling a refresh must cancel its background read")
+        print("Refresh cancellation: detached reads stop")
+    }
+
     @MainActor
     static func testBackgroundLoading() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -79,6 +120,8 @@ extension StatsViewModel {
 struct AppBackgroundLoadingTests {
     @MainActor
     static func main() async throws {
+        try StatsViewModel.testFirstPaintPrioritizesSmallFiles()
+        await StatsViewModel.testDiskTaskCancellation()
         try await StatsViewModel.testBackgroundLoading()
     }
 }

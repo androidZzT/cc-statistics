@@ -1,11 +1,14 @@
-"""解析 Claude Code / Codex / Gemini 会话文件"""
+"""解析本地 AI 编程会话文件。"""
 
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -40,7 +43,7 @@ class Session:
     session_id: str
     project_path: str
     file_path: Path
-    source: str = "claude"  # "claude" | "codex" | "gemini"
+    source: str = "claude"
     messages: list[Message] = field(default_factory=list)
 
 
@@ -1454,8 +1457,158 @@ def _looks_like_cursor_db(path: Path) -> bool:
     return path.name == "state.vscdb"
 
 
+AGY_TRANSCRIPT_NAMES = ("transcript_full.jsonl", "transcript.jsonl")
+
+
+def agy_transcript_home(path: Path) -> Path | None:
+    if (
+        path.name in AGY_TRANSCRIPT_NAMES
+        and len(path.parents) >= 5
+        and path.parent.name == "logs"
+        and path.parents[1].name == ".system_generated"
+        and path.parents[3].name == "brain"
+    ):
+        return path.parents[4]
+    return None
+
+
+def find_agy_sessions(home: Path) -> list[Path]:
+    files: dict[Path, Path] = {}
+    for name in AGY_TRANSCRIPT_NAMES:
+        for path in (home / "brain").glob(f"*/.system_generated/logs/{name}"):
+            if path.parent not in files and path.is_file():
+                files[path.parent] = path
+    return sorted(files.values())
+
+
+def agy_metadata_files(home: Path) -> tuple[Path, ...]:
+    db = home / "conversation_summaries.db"
+    return db, db.with_suffix(".db-wal"), home / "cache" / "last_conversations.json"
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None
+
+
+def agy_projects(home: Path) -> dict[str, str]:
+    return _read_agy_projects(home, tuple(_file_stamp(path) for path in agy_metadata_files(home)))
+
+
+@lru_cache(maxsize=8)
+def _read_agy_projects(home: Path, stamps: tuple) -> dict[str, str]:
+    db, _, last_conversations = agy_metadata_files(home)
+    projects: dict[str, str] = {}
+    if stamps[0] is not None:
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+                for conversation_id, workspaces in conn.execute(
+                    "SELECT conversation_id, workspace_uris FROM conversation_summaries"
+                ):
+                    try:
+                        uris = json.loads(workspaces)
+                        if isinstance(uris, list):
+                            for uri in uris:
+                                if isinstance(uri, str) and uri.startswith("file:///"):
+                                    projects[conversation_id] = _file_uri_to_path(uri)
+                                    break
+                    except (ValueError, TypeError):
+                        continue
+        except sqlite3.Error:
+            pass
+
+    if stamps[2] is not None:
+        try:
+            recent = json.loads(last_conversations.read_bytes())
+            if isinstance(recent, dict):
+                for workspace, conversation_id in recent.items():
+                    if isinstance(conversation_id, str) and Path(workspace).is_absolute():
+                        projects.setdefault(conversation_id, workspace)
+        except (OSError, ValueError):
+            pass
+    return projects
+
+
+def _agy_text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _agy_tool_calls(raw: Any, timestamp: str) -> list[ToolCall]:
+    calls = []
+    for call in raw if isinstance(raw, list) else []:
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"]:
+            continue
+        name = call["name"]
+        args = call.get("args")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = None
+        args = args if isinstance(args, dict) else {}
+        path = _agy_text(args.get("Path"))
+        if path and name == "write_file":
+            name = "Write"
+            args = {"file_path": path, "content": _agy_text(args.get("Content"))}
+        elif path and name == "edit_file":
+            edits = args.get("Edits")
+            edits = edits if isinstance(edits, list) else [args]
+            name = "Edit"
+            args = {
+                "file_path": path,
+                "old_string": "\n".join(e["Target"] for e in edits if isinstance(e, dict) and _agy_text(e.get("Target"))),
+                "new_string": "\n".join(e["Replacement"] for e in edits if isinstance(e, dict) and _agy_text(e.get("Replacement"))),
+            }
+        calls.append(ToolCall(name=name, input=args, timestamp=timestamp))
+    return calls
+
+
+def _parse_agy_transcript(path: Path, home: Path) -> Session:
+    session_id = path.parents[2].name
+    messages = []
+    with path.open("rb") as transcript:
+        for line in transcript:
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            timestamp = _agy_text(record.get("created_at"))
+            try:
+                if datetime.fromisoformat(timestamp.replace("Z", "+00:00")).tzinfo is None:
+                    continue
+            except ValueError:
+                continue
+            content = _agy_text(record.get("content"))
+            kind = record.get("type")
+            if kind == "USER_INPUT" and record.get("source") == "USER_EXPLICIT":
+                messages.append(Message("user", timestamp, content, session_id=session_id))
+            elif kind in ("PLANNER_RESPONSE", "CHECKPOINT") and record.get("status") == "DONE":
+                usage = {
+                    "input_tokens": record.get("input_tokens"),
+                    "output_tokens": record.get("output_tokens"),
+                    "cache_read_input_tokens": record.get("cache_read_tokens"),
+                }
+                usage = {key: value for key, value in usage.items() if type(value) is int and 0 < value <= 2**31 - 1}
+                if kind == "CHECKPOINT" and not usage:
+                    continue
+                messages.append(Message(
+                    "assistant", timestamp, content, model=_agy_text(record.get("model")) or "agy-unknown",
+                    usage=usage, tool_calls=_agy_tool_calls(record.get("tool_calls"), timestamp),
+                    session_id=session_id,
+                ))
+    project_path = agy_projects(home).get(session_id, "")
+    return Session(session_id, project_path, path, "agy", messages)
+
+
 def parse_session_file(path: Path) -> Session:
-    """自动识别并解析会话文件（Claude / Codex / Gemini）"""
+    """自动识别并解析会话文件。"""
+    if (agy_home := agy_transcript_home(path)) is not None:
+        return _parse_agy_transcript(path, agy_home)
     if _looks_like_cursor_db(path):
         return parse_cursor_db(path)
     if path.suffix == ".json":

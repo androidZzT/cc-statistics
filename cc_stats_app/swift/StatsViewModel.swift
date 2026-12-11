@@ -95,8 +95,8 @@ final class StatsViewModel: ObservableObject {
     private static let hugeDatasetByteThreshold: Int64 = 512 * 1024 * 1024
     private static let hugeDatasetRecentDays = 30
     private static let chartHistoryDays = 14
-    private static let firstPaintFileBatchSize = 24
-    private static let fastInitialFileByteThreshold: Int64 = 2 * 1024 * 1024
+    nonisolated private static let firstPaintFileBatchSize = 24
+    nonisolated private static let fastInitialFileByteThreshold: Int64 = 2 * 1024 * 1024
     private static let progressiveInitialDelayNanoseconds: UInt64 = 2_000_000_000
     private static let progressiveChunkSize = 8
     private static let progressiveChunkPauseNanoseconds: UInt64 = 900_000_000
@@ -113,8 +113,8 @@ final class StatsViewModel: ObservableObject {
             if isPanelVisible {
                 startAutoRefresh()
                 triggerProgressiveInitialLoadIfNeeded()
-                // 首次启动仍在解析时不要叠加第二轮全量刷新，否则大数据量会把首屏拖住。
-                if !(isLoading && stats == nil && cachedSessions.isEmpty) {
+                // Reopening the panel should let an in-flight refresh finish.
+                if !isLoading {
                     refresh()
                 }
             } else {
@@ -318,9 +318,10 @@ final class StatsViewModel: ObservableObject {
             progressiveLoadTask = nil
             deferredInitialFilePaths = []
             if currentProject == nil {
-                let (loadedProjects, currentModTimes, changedFiles) = await Task.detached(priority: .userInitiated) {
+                let (loadedProjects, currentModTimes, changedFiles) = await Self.runDiskTask(priority: .userInitiated) {
                     Self.incrementalCheckForSource(currentSource, project: nil, oldModTimes: [:])
-                }.value
+                }
+                guard !Task.isCancelled else { return }
                 updateLoadingProgress(0.18, phase: Self.loadingText(zh: "发现会话文件", en: "Indexing session files"))
 
                 updateLoadingProgress(
@@ -334,9 +335,10 @@ final class StatsViewModel: ObservableObject {
                 let sortedFiles = changedFiles.sorted {
                     (currentModTimes[$0] ?? .distantPast) > (currentModTimes[$1] ?? .distantPast)
                 }
-                let totalBytes = await Task.detached(priority: .utility) {
+                let totalBytes = await Self.runDiskTask(priority: .utility) {
                     Self.totalFileBytes(sortedFiles)
-                }.value
+                }
+                guard !Task.isCancelled else { return }
                 updateLoadingProgress(0.28, phase: Self.loadingText(zh: "准备首屏数据", en: "Preparing first paint"))
 
                 cachedProjects = loadedProjects
@@ -373,18 +375,19 @@ final class StatsViewModel: ObservableObject {
                     }
                 }
 
-                initialFiles = Self.prioritizeFastFirstPaintFiles(initialFiles)
-
-                let firstBatchSize = min(Self.firstPaintFileBatchSize, initialFiles.count)
-                let firstBatch = Array(initialFiles.prefix(firstBatchSize))
-                let remaining = Array(initialFiles.dropFirst(firstBatchSize))
+                let filesForFirstPaint = initialFiles
+                let (firstBatch, remaining) = await Self.runDiskTask(priority: .utility) {
+                    Self.firstPaintBatches(filesForFirstPaint)
+                }
+                guard !Task.isCancelled else { return }
 
                 updateLoadingProgress(0.42, phase: Self.loadingText(zh: "解析最近会话", en: "Parsing recent sessions"))
                 let firstSessions = await parseFilesWithProgress(
                     firstBatch, source: currentSource, compactForMemory: true,
                     priority: .userInitiated, stage: L10n.loadingInitialBatch,
-                    baseProgress: 0.42, progressSpan: 0.24, chunkSize: 40
+                    baseProgress: 0.42, progressSpan: 0.24, chunkSize: 8
                 )
+                guard !Task.isCancelled else { return }
                 updateLoadingProgress(0.68, phase: Self.loadingText(zh: "生成统计结果", en: "Building statistics"))
 
                 cachedSessions = firstSessions
@@ -392,6 +395,7 @@ final class StatsViewModel: ObservableObject {
 
                 // 先渲染第一屏，避免等待全量文件解析完成
                 await applyFilterAndUpdate(lightweight: true)
+                guard !Task.isCancelled else { return }
                 if generation == refreshGeneration {
                     isLoading = false
                     updateLoadingProgress(1.0, phase: Self.loadingText(zh: "首屏已就绪", en: "First paint ready"))
@@ -407,14 +411,16 @@ final class StatsViewModel: ObservableObject {
             } else {
                 // 指定项目时按原路径解析，保证路径筛选语义准确
                 updateLoadingProgress(0.32, phase: Self.loadingText(zh: "解析项目会话", en: "Parsing project sessions"))
-                let (loadedProjects, sessions, fileModTimes) = await Task.detached(priority: .userInitiated) {
+                let (loadedProjects, sessions, fileModTimes) = await Self.runDiskTask(priority: .userInitiated) {
                     Self.fullParseForSource(currentSource, project: currentProject)
-                }.value
+                }
+                guard !Task.isCancelled else { return }
 
                 updateLoadingProgress(0.72, phase: Self.loadingText(zh: "压缩历史会话", en: "Compacting history"))
-                let compacted = await Task.detached(priority: .utility) {
+                let compacted = await Self.runDiskTask(priority: .utility) {
                     Self.compactSessionsForMemory(sessions)
-                }.value
+                }
+                guard !Task.isCancelled else { return }
 
                 cachedProjects = loadedProjects
                 cachedSessions = compacted
@@ -431,9 +437,10 @@ final class StatsViewModel: ObservableObject {
             let oldModTimes = cachedFileModTimes
 
             updateLoadingProgress(0.24, phase: Self.loadingText(zh: "检查新增会话", en: "Checking for changes"))
-            let (loadedProjects, currentModTimes, changedFiles) = await Task.detached(priority: .userInitiated) {
+            let (loadedProjects, currentModTimes, changedFiles) = await Self.runDiskTask(priority: .userInitiated) {
                 Self.incrementalCheckForSource(currentSource, project: currentProject, oldModTimes: oldModTimes)
-            }.value
+            }
+            guard !Task.isCancelled else { return }
 
             updateLoadingProgress(
                 stage: L10n.loadingScanning,
@@ -447,7 +454,10 @@ final class StatsViewModel: ObservableObject {
             cachedProjects = loadedProjects
 
             // 如果没有任何文件变化，纯缓存命中，直接 return
-            guard !changedFiles.isEmpty else {
+            let removedAgyFiles = Set(oldModTimes.keys.filter {
+                currentModTimes[$0] == nil && AgyParser.conversationID(for: $0) != nil
+            })
+            guard !changedFiles.isEmpty || !removedAgyFiles.isEmpty else {
                 updateLoadingProgress(
                     stage: L10n.loadingAggregating,
                     detail: L10n.loadingNoChanges,
@@ -461,11 +471,12 @@ final class StatsViewModel: ObservableObject {
             let newSessions = await parseFilesWithProgress(
                 changedFiles, source: currentSource, compactForMemory: true,
                 priority: .userInitiated, stage: L10n.loadingRemaining,
-                baseProgress: 0.52, progressSpan: 0.25, chunkSize: 80
+                baseProgress: 0.52, progressSpan: 0.25, chunkSize: 8
             )
+            guard !Task.isCancelled else { return }
 
             // 将变化文件的路径收集为 Set，用于替换/追加
-            let changedPaths = Set(changedFiles)
+            let changedPaths = Set(changedFiles).union(removedAgyFiles)
 
             // 移除旧的同路径 session，追加新解析的 session
             var updated = cachedSessions.filter { !changedPaths.contains($0.filePath) }
@@ -480,6 +491,18 @@ final class StatsViewModel: ObservableObject {
     }
 
     // MARK: - Static Parse Helpers (called from Task.detached)
+
+    nonisolated private static func runDiskTask<T: Sendable>(
+        priority: TaskPriority,
+        _ operation: @escaping @Sendable () -> T
+    ) async -> T {
+        let task = Task.detached(priority: priority, operation: operation)
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
 
     private func parseFilesWithProgress(
         _ files: [String],
@@ -501,9 +524,9 @@ final class StatsViewModel: ObservableObject {
             if Task.isCancelled { return parsed }
             let end = min(idx + chunkSize, files.count)
             let chunk = Array(files[idx..<end])
-            let parsedChunk = await Task.detached(priority: priority) {
+            let parsedChunk = await Self.runDiskTask(priority: priority) {
                 Self.parseSessions(forFiles: chunk, source: source, compactForMemory: compactForMemory)
-            }.value
+            }
             guard !Task.isCancelled else { return parsed }
             parsed.append(contentsOf: parsedChunk)
             idx = end
@@ -533,37 +556,41 @@ final class StatsViewModel: ObservableObject {
         return calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? .distantPast
     }
 
-    private static func prioritizeFastFirstPaintFiles(_ paths: [String]) -> [String] {
-        guard paths.count > firstPaintFileBatchSize else { return paths }
-
-        var fast: [String] = []
-        var slow: [String] = []
+    nonisolated private static func firstPaintBatches(_ paths: [String]) -> ([String], [String]) {
+        var first: [String] = []
+        var remaining: [String] = []
+        var smallest: (index: Int, bytes: Int64)?
         for path in paths {
-            if fileByteSize(path) <= fastInitialFileByteThreshold {
-                fast.append(path)
-            } else {
-                slow.append(path)
+            if Task.isCancelled { break }
+            if first.count < firstPaintFileBatchSize {
+                let bytes = fileByteSize(path)
+                if bytes <= fastInitialFileByteThreshold {
+                    first.append(path)
+                    continue
+                }
+                if smallest.map({ bytes < $0.bytes }) ?? true {
+                    smallest = (remaining.count, bytes)
+                }
             }
+            remaining.append(path)
         }
 
-        if fast.isEmpty {
-            return paths.sorted { fileByteSize($0) < fileByteSize($1) }
+        if first.isEmpty, let smallest {
+            first.append(remaining.remove(at: smallest.index))
         }
-        return fast + slow
+        return (first, remaining)
     }
 
-    private static func fileByteSize(_ path: String) -> Int64 {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return 0 }
-        if let size = attrs[.size] as? NSNumber { return size.int64Value }
-        if let size = attrs[.size] as? Int64 { return size }
-        if let size = attrs[.size] as? Int { return Int64(size) }
-        return 0
+    nonisolated private static func fileByteSize(_ path: String) -> Int64 {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
     nonisolated private static func totalFileBytes(_ paths: [String]) -> Int64 {
         let fm = FileManager.default
         var total: Int64 = 0
         for path in paths {
+            if Task.isCancelled { break }
             guard let attrs = try? fm.attributesOfItem(atPath: path) else { continue }
             if let size = attrs[.size] as? NSNumber {
                 total += size.int64Value
@@ -584,6 +611,7 @@ final class StatsViewModel: ObservableObject {
         let claudeParser = SessionParser()
         let codexParser = CodexParser()
         let geminiParser = GeminiParser()
+        let agyParser = AgyParser()
         let fm = FileManager.default
 
         var projects: [ProjectInfo] = []
@@ -594,6 +622,7 @@ final class StatsViewModel: ObservableObject {
             projects = claudeParser.findAllProjects()
                 + codexParser.findAllProjects()
                 + geminiParser.findAllProjects()
+                + agyParser.findAllProjects()
             if let project = project {
                 sessions = claudeParser.parseSessions(forProject: project.path)
                     + codexParser.parseSessions(forProject: project.path)
@@ -624,9 +653,15 @@ final class StatsViewModel: ObservableObject {
             } else {
                 sessions = geminiParser.parseAllSessions()
             }
+        case .agy:
+            projects = agyParser.findAllProjects()
         case .cursor:
             projects = claudeParser.findAllProjects()
             sessions = []
+        }
+        if source == .all || source == .agy {
+            sessions += agyParser.allSessionFilePaths(for: project?.path)
+                .compactMap { agyParser.parseSessionFile(atPath: $0) }
         }
 
         // 构建文件修改时间快照
@@ -652,6 +687,7 @@ final class StatsViewModel: ObservableObject {
         let claudeParser = SessionParser()
         let codexParser = CodexParser()
         let geminiParser = GeminiParser()
+        let agyParser = AgyParser()
 
         var projects: [ProjectInfo] = []
         var allFilePaths: [String] = []
@@ -661,6 +697,7 @@ final class StatsViewModel: ObservableObject {
             projects = claudeParser.findAllProjects()
                 + codexParser.findAllProjects()
                 + geminiParser.findAllProjects()
+                + agyParser.findAllProjects()
             if let project = project {
                 // Claude 按 project 目录筛选；Codex/Gemini 按 project 后过滤，需收集全量文件
                 allFilePaths = claudeParser.allSessionFilePaths(forProject: project.path)
@@ -684,15 +721,21 @@ final class StatsViewModel: ObservableObject {
         case .gemini:
             projects = geminiParser.findAllProjects()
             allFilePaths = geminiParser.allSessionFilePaths()
+        case .agy:
+            projects = agyParser.findAllProjects()
         case .cursor:
             projects = claudeParser.findAllProjects()
             allFilePaths = []
+        }
+        if source == .all || source == .agy {
+            allFilePaths += agyParser.allSessionFilePaths(for: project?.path)
         }
 
         // 收集当前文件修改时间
         let fm = FileManager.default
         var currentModTimes: [String: Date] = [:]
         for path in allFilePaths {
+            if Task.isCancelled { break }
             if let attrs = try? fm.attributesOfItem(atPath: path),
                let mtime = attrs[.modificationDate] as? Date {
                 currentModTimes[path] = mtime
@@ -703,7 +746,7 @@ final class StatsViewModel: ObservableObject {
         var changedFiles: [String] = []
         for (path, mtime) in currentModTimes {
             if let oldMtime = oldModTimes[path] {
-                if mtime > oldMtime {
+                if mtime != oldMtime {
                     changedFiles.append(path)
                 }
             } else {
@@ -725,6 +768,7 @@ final class StatsViewModel: ObservableObject {
         let claudeParser = SessionParser()
         let codexParser = CodexParser()
         let geminiParser = GeminiParser()
+        let agyParser = AgyParser()
 
         var parsed: [Session] = []
         parsed.reserveCapacity(files.count)
@@ -732,7 +776,9 @@ final class StatsViewModel: ObservableObject {
         for filePath in files {
             if Task.isCancelled { break }
             let session: Session? = autoreleasepool {
-                if filePath.contains("/.claude/") {
+                if AgyParser.conversationID(for: filePath) != nil {
+                    return agyParser.parseSessionFile(atPath: filePath)
+                } else if filePath.contains("/.claude/") {
                     return claudeParser.parseSessionFile(atPath: filePath)
                 } else if filePath.contains("/.codex/") {
                     return codexParser.parseSessionFile(atPath: filePath)
@@ -930,6 +976,7 @@ final class StatsViewModel: ObservableObject {
                 weeklyCost: weeklyCost
             )
         }.value
+        guard !Task.isCancelled else { return }
 
         // 仅在值变化时赋值，避免无效的 SwiftUI 重渲染
         if self.projects != loadedProjects { self.projects = loadedProjects }
@@ -952,6 +999,7 @@ final class StatsViewModel: ObservableObject {
                 let cursorResult: CursorStats = await Task.detached(priority: .userInitiated) {
                     CursorParser.parse(since: cursorSince)
                 }.value
+                guard !Task.isCancelled else { return }
                 self.cursorStats = cursorResult
             } else {
                 self.cursorStats = nil
@@ -1372,6 +1420,7 @@ final class StatsViewModel: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
+                guard self.isPanelVisible, !self.isLoading else { return }
                 self.refresh()
             }
         }

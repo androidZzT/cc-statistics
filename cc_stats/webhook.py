@@ -9,17 +9,17 @@ from datetime import datetime, timezone
 
 from .analyzer import SessionStats, analyze_session, merge_stats
 from .pricing import estimate_cost_from_token_by_model
-from .sources import collect_session_files, parse_file
+from .sources import SourceKind, collect_session_files, parse_file
 
 
-def _collect_today_stats() -> SessionStats | None:
-    """收集今天的统计数据（Claude + Codex + Gemini）
+def _collect_today_stats(source: SourceKind | None = None) -> SessionStats | None:
+    """收集今天的统计数据
 
     使用 token_by_date 按消息时间戳归日：只要 session 中有消息
     落在今天，该 session 就会被纳入统计。
     """
     today_key = datetime.now().strftime("%Y-%m-%d")
-    all_files = collect_session_files()
+    all_files = collect_session_files(source=source)
     today_stats = []
 
     for f in all_files:
@@ -182,14 +182,16 @@ def _post_json(url: str, payload: dict) -> bool:
         return False
 
 
-def send_notification(webhook_url: str, platform: str = "auto") -> bool:
+def send_notification(
+    webhook_url: str, platform: str = "auto", *, source: SourceKind | None = None,
+) -> bool:
     """发送今日统计通知
 
     Args:
         webhook_url: Webhook URL
         platform: feishu/dingtalk/slack/auto (自动检测)
     """
-    stats = _collect_today_stats()
+    stats = _collect_today_stats(source=source)
     if not stats:
         print("今天暂无会话数据")
         return False

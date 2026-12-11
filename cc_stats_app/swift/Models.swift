@@ -7,6 +7,7 @@ enum DataSource: String, CaseIterable, Identifiable {
     case claudeCode
     case codex
     case gemini
+    case agy
     case cursor
 
     var id: String { rawValue }
@@ -17,6 +18,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
         case .gemini: return "Gemini CLI"
+        case .agy: return "Antigravity CLI"
         case .cursor: return "Cursor"
         }
     }
@@ -27,6 +29,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .claudeCode: return "sparkles"
         case .codex: return "chevron.left.forwardslash.chevron.right"
         case .gemini: return "diamond"
+        case .agy: return "sparkle"
         case .cursor: return "cursorarrow.rays"
         }
     }
@@ -157,7 +160,8 @@ struct Session: Identifiable, Equatable {
     }
 
     var sessionName: String {
-        ((filePath as NSString).lastPathComponent as NSString).deletingPathExtension
+        AgyParser.conversationID(for: filePath)
+            ?? ((filePath as NSString).lastPathComponent as NSString).deletingPathExtension
     }
 
     var startTime: Date? {
@@ -546,6 +550,11 @@ enum CostEstimator {
         "o3-mini": ModelPricing(inputPerMillion: 1.10, outputPerMillion: 4.40, cacheReadPerMillion: 0.55, cacheCreatePerMillion: 1.10),
         "o4-mini": ModelPricing(inputPerMillion: 1.10, outputPerMillion: 4.40, cacheReadPerMillion: 0.55, cacheCreatePerMillion: 1.10),
         // Gemini
+        // Gemini 4 Standard paid API rates (2026-12). Implicit caching only.
+        "gemini-4-argon": ModelPricing(inputPerMillion: 4.00, outputPerMillion: 20.00, cacheReadPerMillion: 0.20, cacheCreatePerMillion: 0),
+        "gemini-4-carbon": ModelPricing(inputPerMillion: 4.00, outputPerMillion: 20.00, cacheReadPerMillion: 0.20, cacheCreatePerMillion: 0),
+        "gemini-4-neon": ModelPricing(inputPerMillion: 3.00, outputPerMillion: 15.00, cacheReadPerMillion: 0.15, cacheCreatePerMillion: 0),
+        "gemini-4-hydrogen": ModelPricing(inputPerMillion: 1.50, outputPerMillion: 7.50, cacheReadPerMillion: 0.075, cacheCreatePerMillion: 0),
         "gemini-3.5-flash": ModelPricing(inputPerMillion: 1.50, outputPerMillion: 9.00, cacheReadPerMillion: 0.15, cacheCreatePerMillion: 1.50),
         "gemini-3.1-pro": ModelPricing(inputPerMillion: 2.00, outputPerMillion: 12.00, cacheReadPerMillion: 0.20, cacheCreatePerMillion: 2.00),
         "gemini-3.1-flash-lite": ModelPricing(inputPerMillion: 0.25, outputPerMillion: 1.50, cacheReadPerMillion: 0.025, cacheCreatePerMillion: 0.25),
@@ -594,6 +603,10 @@ enum CostEstimator {
 
     private static func matchPricing(_ model: String) -> ModelPricing {
         let lower = model.lowercased()
+        if lower == "agy-unknown" {
+            return ModelPricing(inputPerMillion: 0, outputPerMillion: 0, cacheReadPerMillion: 0, cacheCreatePerMillion: 0)
+        }
+
         // OpenAI / Codex
         if lower.contains("gpt-5.5-pro") { return pricing["gpt-5.5-pro"]! }
         if lower.contains("gpt-5.5") { return pricing["gpt-5.5"]! }
@@ -614,6 +627,10 @@ enum CostEstimator {
         if lower.contains("o1") { return pricing["o1"]! }
 
         // Gemini
+        if lower.contains("gemini-4-argon") { return pricing["gemini-4-argon"]! }
+        if lower.contains("gemini-4-carbon") { return pricing["gemini-4-carbon"]! }
+        if lower.contains("gemini-4-neon") { return pricing["gemini-4-neon"]! }
+        if lower.contains("gemini-4-hydrogen") { return pricing["gemini-4-hydrogen"]! }
         if lower.contains("gemini-3.5-flash") { return pricing["gemini-3.5-flash"]! }
         if lower.contains("gemini-3.1-pro") { return pricing["gemini-3.1-pro"]! }
         if lower.contains("gemini-3.1-flash-lite") { return pricing["gemini-3.1-flash-lite"]! }

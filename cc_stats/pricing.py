@@ -57,6 +57,11 @@ MODEL_PRICING: dict[str, Pricing] = {
     "o3-mini": {"input": 1.10, "output": 4.40, "cache_read": 0.55, "cache_create": 1.10},
     "o4-mini": {"input": 1.10, "output": 4.40, "cache_read": 0.55, "cache_create": 1.10},
     # Gemini
+    # Gemini 4 Standard paid API rates (2026-12). Implicit caching only.
+    "gemini-4-argon": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_create": 0.0},
+    "gemini-4-carbon": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_create": 0.0},
+    "gemini-4-neon": {"input": 3.00, "output": 15.00, "cache_read": 0.15, "cache_create": 0.0},
+    "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_create": 0.0},
     "gemini-3.5-flash": {"input": 1.50, "output": 9.00, "cache_read": 0.15, "cache_create": 1.50},
     "gemini-3.1-pro": {"input": 2.00, "output": 12.00, "cache_read": 0.20, "cache_create": 2.00},
     "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50, "cache_read": 0.025, "cache_create": 0.25},
@@ -72,6 +77,9 @@ MODEL_PRICING: dict[str, Pricing] = {
 def match_model_pricing(model: str) -> Pricing:
     """根据模型名匹配单价，未知模型按同厂商主力模型保守回退。"""
     lower = model.lower()
+
+    if lower == "agy-unknown":
+        return {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_create": 0.0}
 
     # OpenAI / Codex
     if "gpt-5.5-pro" in lower:
@@ -110,6 +118,14 @@ def match_model_pricing(model: str) -> Pricing:
         return MODEL_PRICING["o1"]
 
     # Gemini
+    if "gemini-4-argon" in lower:
+        return MODEL_PRICING["gemini-4-argon"]
+    if "gemini-4-carbon" in lower:
+        return MODEL_PRICING["gemini-4-carbon"]
+    if "gemini-4-neon" in lower:
+        return MODEL_PRICING["gemini-4-neon"]
+    if "gemini-4-hydrogen" in lower:
+        return MODEL_PRICING["gemini-4-hydrogen"]
     if "gemini-3.5-flash" in lower:
         return MODEL_PRICING["gemini-3.5-flash"]
     if "gemini-3.1-pro" in lower:

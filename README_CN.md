@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/desktop_now.png" width="480" alt="cc-statistics macOS App" style="border-radius: 16px;">
   <h1>cc-statistics</h1>
-  <p><strong>唯一能把 Claude Code、Gemini CLI、Codex CLI 和 Cursor 统一到一个原生 macOS 应用的 AI 编程追踪工具。</strong></p>
+  <p><strong>在一个原生 macOS 应用中追踪 Claude Code、Gemini CLI、Codex CLI、Cursor 和 Antigravity CLI。</strong></p>
   <p><em>追踪你所有 AI 工具的每一个 Token、费用和会话。100% 本地。零依赖。</em></p>
 
   <p>
@@ -42,6 +42,7 @@
 |---|:---:|:---:|:---:|:---:|
 | **Claude Code** | ✅ | ✅ | ✅ | ✅ |
 | **Gemini CLI** | ✅ | ❌ | ❌ | ❌ |
+| **Antigravity CLI** | ✅ | ❌ | ❌ | ❌ |
 | **Codex CLI** | ✅ | ❌ | ❌ | ❌ |
 | **Cursor** | ✅ | ❌ | ❌ | ❌ |
 | **原生 macOS 应用** | ✅ | ❌ | ❌ | ❌ |
@@ -68,7 +69,7 @@
 ## 🚀 功能特性
 
 ### 🌐 四平台统一视图
-> Claude Code · Gemini CLI · Codex CLI · Cursor — 可切换单个平台或将四个平台聚合为一份报告。所有数据源均从本地文件读取，无需 API Key、无需登录、不发起任何网络请求。
+> Claude Code · Gemini CLI · Codex CLI · Cursor · Antigravity CLI — 可切换单个平台或将它们聚合为一份报告。所有数据源均从本地文件读取，无需 API Key、无需登录、不发起任何网络请求。
 
 ### 🖥️ 原生 macOS 状态栏应用
 > 预编译 SwiftUI 二进制 — 运行 `cc-stats-app` 后常驻状态栏。一眼看到 Claude logo + 当日 Token 用量 + 预估费用。触达每日用量额度时变**红**预警。右键菜单切换显示模式。全局快捷键 `Cmd+Shift+C` 随时唤出完整面板。
@@ -185,7 +186,7 @@
 ### 前置条件
 
 - Python 3.10+
-- 已安装并使用过以下至少一种工具：Claude Code CLI、Gemini CLI、Codex CLI 或 Cursor
+- 已安装并使用过以下至少一种工具：Claude Code CLI、Gemini CLI、Codex CLI、Cursor 或 Antigravity CLI
 
 ### 3 步搞定
 
@@ -195,6 +196,7 @@ uv tool install cc-statistics   # 或：pipx install cc-statistics
 
 # 2. 运行第一份报告（所有平台，最近 7 天）
 cc-stats --all --since 7d
+cc-stats --source agy --all   # 统计 Antigravity CLI 会话
 
 # 3. 启动 macOS 状态栏应用（仅 macOS）
 cc-stats-app
@@ -257,9 +259,12 @@ cc-stats-app                  # 启动 macOS 状态栏应用
 |--------|---------|
 | Claude Code | `~/.claude/projects/<project>/<session>.jsonl` |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/<session>.json` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` |
 | Codex CLI | `~/.codex/sessions/*.jsonl` |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` |
 | Git 变更 | 项目目录的 `git log --numstat` |
+
+Antigravity CLI 每个会话读取一份本地 JSONL，优先选用完整日志。项目按会话索引中的第一个本地工作区归属。Token 统计读取日志原值，Gemini 4 费用按 API 标准费率估算。未记录模型的步骤只计入 Token 总量。
 
 ### 路径覆盖（跨平台 / 测试）
 
@@ -270,6 +275,7 @@ cc-stats-app                  # 启动 macOS 状态栏应用
 | `CC_STATS_CLAUDE_PROJECTS_DIR` | Claude Code 项目日志目录 |
 | `CC_STATS_CODEX_HOME` | Codex home；读取其下的 `sessions/` |
 | `CC_STATS_GEMINI_HOME` | Gemini home；读取其下的 `tmp/*/chats/` |
+| `CC_STATS_AGY_HOME` | Antigravity CLI 数据目录，包含 `brain/` 和 `conversation_summaries.db` |
 
 ---
 

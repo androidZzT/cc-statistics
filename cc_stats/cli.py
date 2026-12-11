@@ -11,13 +11,15 @@ from pathlib import Path
 from . import __version__
 from .analyzer import SessionStats, TokenUsage, analyze_session, merge_stats
 from .formatter import format_skill_stats, format_stats
-from .parser import _claude_session_entry_files
 from .sources import (
+    AGY_DISPLAY_NAME,
     SourceKind,
     collect_session_files,
     collect_session_files_by_keyword,
     list_projects,
+    normalize_source,
     parse_file,
+    parse_sessions,
 )
 
 
@@ -146,22 +148,6 @@ def _trim_stats_by_date_range(
         stats.token_by_model = {}
 
 
-def _resolve_project_name(proj_dir: Path, jsonl_files: list[Path]) -> str:
-    """从 JSONL 文件中的 cwd 字段还原项目真实路径"""
-    import json
-    for jf in jsonl_files:
-        with open(jf, encoding="utf-8") as fh:
-            for ln in fh:
-                try:
-                    obj = json.loads(ln)
-                    if obj.get("cwd"):
-                        return obj["cwd"]
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-    # fallback: 目录名本身
-    return proj_dir.name
-
-
 def _display_width(s: str) -> int:
     """计算字符串的终端显示宽度（CJK 字符占 2 列）"""
     width = 0
@@ -187,42 +173,26 @@ def _compare_projects(args) -> None:
     """对比所有项目的关键指标"""
     from .formatter import _fmt_duration, _fmt_tokens
 
-    claude_projects = Path.home() / ".claude" / "projects"
-    if not claude_projects.exists():
-        print("未找到 Claude Code 项目数据")
-        return
+    grouped: dict[str, list[SessionStats]] = {}
+    for path in collect_session_files(source=args.source or SourceKind.CLAUDE):
+        try:
+            sessions = parse_sessions(path)
+        except (OSError, ValueError):
+            continue
+        for session in sessions:
+            stats = analyze_session(session)
+            if args.since and stats.end_time and stats.end_time < args.since:
+                continue
+            if args.until and stats.start_time and stats.start_time > args.until:
+                continue
+            project = session.project_path or (
+                AGY_DISPLAY_NAME if session.source == SourceKind.AGY.value else path.parent.name
+            )
+            grouped.setdefault(project, []).append(stats)
 
     projects: list[dict] = []
-
-    for proj in sorted(claude_projects.iterdir()):
-        if not proj.is_dir():
-            continue
-        jsonl_files = _claude_session_entry_files(proj)
-        if not jsonl_files:
-            continue
-
-        name = _resolve_project_name(proj, jsonl_files)
-        # 简化路径显示
-        short_name = Path(name).name if "/" in name else name
-
-        all_stats = []
-        for f in jsonl_files:
-            try:
-                session = _parse_session(f)
-                stats = analyze_session(session)
-
-                # 时间过滤
-                if args.since and stats.end_time and stats.end_time < args.since:
-                    continue
-                if args.until and stats.start_time and stats.start_time > args.until:
-                    continue
-
-                all_stats.append(stats)
-            except Exception:
-                continue
-
-        if not all_stats:
-            continue
+    for name, all_stats in grouped.items():
+        short_name = Path(name).name or name
 
         # 按日期裁剪 token
         if args.since or args.until:
@@ -294,9 +264,9 @@ def _compare_projects(args) -> None:
     print()
 
 
-def _list_projects() -> None:
-    """列出所有已知项目（Claude + Codex + Gemini）"""
-    projects = list_projects()
+def _list_projects(source: SourceKind | None = None) -> None:
+    """列出所选数据源的项目。"""
+    projects = list_projects(source=source)
     if not projects:
         print("未找到项目数据")
         print()
@@ -306,12 +276,14 @@ def _list_projects() -> None:
         SourceKind.CLAUDE: "Claude Code",
         SourceKind.CODEX: "Codex",
         SourceKind.GEMINI: "Gemini CLI",
+        SourceKind.CURSOR: "Cursor",
+        SourceKind.AGY: AGY_DISPLAY_NAME,
     }
     by_source: dict[SourceKind, list] = {}
     for project in projects:
         by_source.setdefault(project.source, []).append(project)
 
-    for source in (SourceKind.CLAUDE, SourceKind.CODEX, SourceKind.GEMINI):
+    for source in labels:
         items = by_source.get(source, [])
         if not items:
             continue
@@ -356,8 +328,7 @@ def _show_rate_limit(args) -> None:
     from .formatter import format_rate_limit
     from .rate_limiter import analyze_rate_limit
 
-    # 收集所有会话文件（Claude + Codex + Gemini）
-    session_files: list[Path] = collect_session_files()
+    session_files: list[Path] = collect_session_files(source=args.source)
 
     if not session_files:
         print("未找到会话文件。", file=sys.stderr)
@@ -407,7 +378,7 @@ def _show_git_integration(args) -> None:
         sys.exit(1)
 
     # 收集所有会话文件
-    session_files: list[Path] = collect_session_files()
+    session_files: list[Path] = collect_session_files(source=args.source)
 
     if not session_files:
         import sys
@@ -444,7 +415,7 @@ def _show_git_integration(args) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="cc-stats",
-        description="AI Coding 会话统计工具 — 支持 Claude Code / Codex / Gemini CLI",
+        description="AI Coding 会话统计工具",
     )
     parser.add_argument(
         "-v",
@@ -462,6 +433,12 @@ def main(argv: list[str] | None = None) -> None:
         "--all",
         action="store_true",
         help="分析所有项目的所有会话",
+    )
+    parser.add_argument(
+        "--source",
+        type=normalize_source,
+        metavar="{" + ",".join(kind.value for kind in SourceKind) + "}",
+        help="按平台筛选会话",
     )
     parser.add_argument(
         "--list",
@@ -581,6 +558,7 @@ def main(argv: list[str] | None = None) -> None:
         result = find_and_export(
             args.export_chat,
             include_tools=args.include_tools,
+            source=args.source,
         )
         if result:
             # 保存到桌面
@@ -594,12 +572,12 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.report:
         from .reporter import generate_report
-        print(generate_report(args.report))
+        print(generate_report(args.report, source=args.source))
         return
 
     if args.notify:
         from .webhook import send_notification
-        send_notification(args.notify, args.platform or "auto")
+        send_notification(args.notify, args.platform or "auto", source=args.source)
         return
 
     if args.install_hooks:
@@ -650,10 +628,10 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.list_projects:
-        _list_projects()
+        _list_projects(args.source)
         return
 
-    # 确定要分析的会话文件（Claude JSONL + Codex JSONL + Gemini JSON）
+    # 确定要分析的会话文件
     session_files: list[Path] = []
 
     if args.path:
@@ -661,18 +639,18 @@ def main(argv: list[str] | None = None) -> None:
         if p.is_file() and p.suffix in (".jsonl", ".json"):
             session_files = [p]
         elif p.is_dir():
-            session_files = collect_session_files(project_dir=p)
+            session_files = collect_session_files(source=args.source, project_dir=p)
         if not session_files:
-            # 作为关键词模糊搜索（Claude + Codex + Gemini）
-            session_files = collect_session_files_by_keyword(args.path)
+            # 作为关键词模糊搜索
+            session_files = collect_session_files_by_keyword(args.path, source=args.source)
         if not session_files:
             print(f"找不到: {args.path}", file=sys.stderr)
             sys.exit(1)
     elif args.all:
-        session_files = collect_session_files()
+        session_files = collect_session_files(source=args.source)
     else:
         # 默认：当前目录
-        session_files = collect_session_files(project_dir=Path.cwd())
+        session_files = collect_session_files(source=args.source, project_dir=Path.cwd())
 
     # 去重（保留原顺序）
     session_files = list(dict.fromkeys(session_files))
@@ -684,13 +662,23 @@ def main(argv: list[str] | None = None) -> None:
     # 按修改时间排序
     session_files.sort(key=lambda f: f.stat().st_mtime)
 
-    if args.last:
-        session_files = session_files[-args.last:]
+    last_count = args.last if args.last and args.last > 0 else None
+    paths = reversed(session_files) if last_count else iter(session_files)
+    if args.last and args.last < 0:
+        paths = iter(session_files[-args.last:])
 
     # 解析 & 分析（按时间范围过滤）
     all_stats = []
-    for f in session_files:
+    selected_count = 0
+    for f in paths:
+        if selected_count == last_count:
+            break
         session = _parse_session(f)
+        if args.source not in (None, SourceKind.ALL, normalize_source(session.source)):
+            continue
+        if session.source == SourceKind.AGY.value and not session.messages:
+            continue
+        selected_count += 1
         stats = analyze_session(session)
 
         # --since: 跳过结束时间在 since 之前的会话
@@ -705,6 +693,9 @@ def main(argv: list[str] | None = None) -> None:
     if not all_stats:
         print("指定时间范围内无会话。", file=sys.stderr)
         sys.exit(1)
+
+    if last_count:
+        all_stats.reverse()
 
     # 按日期裁剪 token：跨越过滤范围的 session 只计入范围内日期的 token
     if args.since or args.until:
