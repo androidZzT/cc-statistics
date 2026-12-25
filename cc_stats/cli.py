@@ -9,11 +9,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__
-from .analyzer import SessionStats, TokenUsage, analyze_session, merge_stats
+from .analyzer import SessionStats, TokenUsage, attach_git_stats, merge_stats
 from .formatter import format_skill_stats, format_stats
+from .parser import agy_transcript_home
+from .session_stats import gap_notes, load_session_stats
 from .sources import (
     AGY_DISPLAY_NAME,
     SourceKind,
+    active_sources,
     collect_session_files,
     collect_session_files_by_keyword,
     list_projects,
@@ -21,11 +24,6 @@ from .sources import (
     parse_file,
     parse_sessions,
 )
-
-
-def _parse_session(path: Path):
-    """根据文件类型选择解析器"""
-    return parse_file(path)
 
 
 def _parse_time_arg(value: str, *, as_end_of_day: bool = False) -> datetime:
@@ -169,26 +167,47 @@ def _pad_left(s: str, width: int) -> str:
     return ' ' * (width - _display_width(s)) + s
 
 
+def _overlaps(stats: SessionStats, since: datetime | None, until: datetime | None) -> bool:
+    """会话和 [since, until] 有没有交集；没有时间的会话不排除。"""
+    if since and stats.end_time and stats.end_time < since:
+        return False
+    return not (until and stats.start_time and stats.start_time > until)
+
+
+def _last_sessions(files: list[Path], count: int | None) -> list[Path]:
+    """最近的 count 个会话，files 已按时间排好。空的 Antigravity 启动日志不占名额。"""
+    if not count:
+        return files
+    if count < 0:
+        return files[-count:]
+    picked: list[Path] = []
+    for path in reversed(files):
+        if len(picked) == count:
+            break
+        if agy_transcript_home(path) is None or parse_file(path).messages:
+            picked.append(path)
+    return picked[::-1]
+
+
+def _print_gaps(source: SourceKind | None, damaged: int = 0) -> None:
+    for note in gap_notes(source, damaged):
+        print(f"⚠️  {note}", file=sys.stderr)
+
+
 def _compare_projects(args) -> None:
     """对比所有项目的关键指标"""
     from .formatter import _fmt_duration, _fmt_tokens
 
+    source = args.source or SourceKind.CLAUDE
+    load = load_session_stats(collect_session_files(source=source), parse=parse_sessions, since=args.since)
+    _print_gaps(source, load.damaged)
+    in_range = [item for item in load.items if _overlaps(item.stats, args.since, args.until)]
     grouped: dict[str, list[SessionStats]] = {}
-    for path in collect_session_files(source=args.source or SourceKind.CLAUDE):
-        try:
-            sessions = parse_sessions(path)
-        except (OSError, ValueError):
-            continue
-        for session in sessions:
-            stats = analyze_session(session)
-            if args.since and stats.end_time and stats.end_time < args.since:
-                continue
-            if args.until and stats.start_time and stats.start_time > args.until:
-                continue
-            project = session.project_path or (
-                AGY_DISPLAY_NAME if session.source == SourceKind.AGY.value else path.parent.name
-            )
-            grouped.setdefault(project, []).append(stats)
+    for item, stats in zip(in_range, attach_git_stats([item.stats for item in in_range])):
+        project = stats.project_path or (
+            AGY_DISPLAY_NAME if item.source == SourceKind.AGY.value else item.path.parent.name
+        )
+        grouped.setdefault(project, []).append(stats)
 
     projects: list[dict] = []
     for name, all_stats in grouped.items():
@@ -267,6 +286,7 @@ def _compare_projects(args) -> None:
 def _list_projects(source: SourceKind | None = None) -> None:
     """列出所选数据源的项目。"""
     projects = list_projects(source=source)
+    _print_gaps(source)
     if not projects:
         print("未找到项目数据")
         print()
@@ -342,14 +362,9 @@ def _show_rate_limit(args) -> None:
         print("最近 1 小时内无活跃会话。")
         return
 
-    all_stats = []
-    for f in session_files:
-        try:
-            session = _parse_session(f)
-            stats = analyze_session(session)
-            all_stats.append(stats)
-        except Exception:
-            continue
+    load = load_session_stats(session_files)
+    _print_gaps(args.source, load.damaged)
+    all_stats = [item.stats for item in load.items]
 
     if not all_stats:
         print("无法分析会话数据。", file=sys.stderr)
@@ -386,18 +401,9 @@ def _show_git_integration(args) -> None:
         sys.exit(1)
 
     # 解析 & 分析
-    all_stats = []
-    for f in session_files:
-        try:
-            session = _parse_session(f)
-            stats = analyze_session(session)
-            if args.since and stats.end_time and stats.end_time < args.since:
-                continue
-            if args.until and stats.start_time and stats.start_time > args.until:
-                continue
-            all_stats.append(stats)
-        except Exception:
-            continue
+    load = load_session_stats(session_files, since=args.since)
+    _print_gaps(args.source, load.damaged)
+    all_stats = [item.stats for item in load.items if _overlaps(item.stats, args.since, args.until)]
 
     if not all_stats:
         import sys
@@ -411,6 +417,27 @@ def _show_git_integration(args) -> None:
         until=args.until if args.until else None,
     )
     print(format_git_integration(result))
+
+
+def _check_receipt_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """小票参数不对就直接报用法错误（退出码 2）。"""
+    if args.receipt is None:
+        if args.output:
+            parser.error("--output 要和 --receipt 一起用")
+        return
+    if args.since or args.until or args.last or args.path:
+        parser.error("--receipt 按整年统计全部项目，不能和项目路径、--since、--until、--last 一起用")
+    others = (
+        args.list_projects, args.skills, args.report, args.compare, args.notify, args.export_chat,
+        args.install_hooks, args.uninstall_hooks, args.notify_test, args.rate_limit, args.git,
+    )
+    if any(others):
+        parser.error("--receipt 一次只打小票，不能和 --list、--report、--compare 这类功能一起用")
+    from .receipt.command import usage_error
+    problem = usage_error(args.receipt, args.source, datetime.now().date())
+    if problem:
+        parser.error(problem)
+
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
@@ -536,7 +563,22 @@ def main(argv: list[str] | None = None) -> None:
         help="显示 Git 集成分析：将会话按时间归属到 commit，计算每 commit 的 Token/成本（默认当前目录）",
     )
 
+    parser.add_argument(
+        "--receipt",
+        nargs="?",
+        type=int,
+        const=0,
+        metavar="YEAR",
+        help="打印年度 Token 账单小票，生成一个可存图的 HTML（默认当年，可配合 --source、--output）",
+    )
+    parser.add_argument(
+        "--output",
+        metavar="PATH",
+        help="小票的保存位置（配合 --receipt 使用，默认当前目录 token-receipt-YEAR.html）",
+    )
+
     args = parser.parse_args(argv)
+    _check_receipt_args(parser, args)
 
     # 启动时检查更新提示（仅读缓存，无网络请求）。放在 parse_args 之后，
     # 避免 cc-stats --version 这类轻量命令触发后台检查。
@@ -546,6 +588,13 @@ def main(argv: list[str] | None = None) -> None:
 
     # 后台触发版本检查（更新缓存，供下次启动时使用）
     _trigger_background_check()
+
+    if args.receipt is not None:
+        from .receipt.command import run_receipt
+        code = run_receipt(args.receipt, args.source, args.output)
+        if code:
+            sys.exit(code)
+        return
 
     # 手动解析时间参数：since 纯日期补全为 00:00:00，until 纯日期补全为 23:59:59
     if args.since:
@@ -636,7 +685,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.path:
         p = Path(args.path)
-        if p.is_file() and p.suffix in (".jsonl", ".json"):
+        if p.is_file() and p.name.endswith((".jsonl", ".json", ".jsonl.zst")):
             session_files = [p]
         elif p.is_dir():
             session_files = collect_session_files(source=args.source, project_dir=p)
@@ -644,6 +693,7 @@ def main(argv: list[str] | None = None) -> None:
             # 作为关键词模糊搜索
             session_files = collect_session_files_by_keyword(args.path, source=args.source)
         if not session_files:
+            _print_gaps(args.source)
             print(f"找不到: {args.path}", file=sys.stderr)
             sys.exit(1)
     elif args.all:
@@ -656,46 +706,25 @@ def main(argv: list[str] | None = None) -> None:
     session_files = list(dict.fromkeys(session_files))
 
     if not session_files:
+        _print_gaps(args.source)
         print("未找到会话文件。使用 --list 查看可用项目。", file=sys.stderr)
         sys.exit(1)
 
     # 按修改时间排序
     session_files.sort(key=lambda f: f.stat().st_mtime)
 
-    last_count = args.last if args.last and args.last > 0 else None
-    paths = reversed(session_files) if last_count else iter(session_files)
-    if args.last and args.last < 0:
-        paths = iter(session_files[-args.last:])
-
     # 解析 & 分析（按时间范围过滤）
-    all_stats = []
-    selected_count = 0
-    for f in paths:
-        if selected_count == last_count:
-            break
-        session = _parse_session(f)
-        if args.source not in (None, SourceKind.ALL, normalize_source(session.source)):
-            continue
-        if session.source == SourceKind.AGY.value and not session.messages:
-            continue
-        selected_count += 1
-        stats = analyze_session(session)
-
-        # --since: 跳过结束时间在 since 之前的会话
-        if args.since and stats.end_time and stats.end_time < args.since:
-            continue
-        # --until: 跳过开始时间在 until 之后的会话
-        if args.until and stats.start_time and stats.start_time > args.until:
-            continue
-
-        all_stats.append(stats)
+    load = load_session_stats(_last_sessions(session_files, args.last), since=args.since)
+    _print_gaps(args.source, load.damaged)
+    wanted_sources = {kind.value for kind in active_sources(args.source)}
+    all_stats = attach_git_stats([
+        item.stats for item in load.items
+        if item.source in wanted_sources and _overlaps(item.stats, args.since, args.until)
+    ])
 
     if not all_stats:
         print("指定时间范围内无会话。", file=sys.stderr)
         sys.exit(1)
-
-    if last_count:
-        all_stats.reverse()
 
     # 按日期裁剪 token：跨越过滤范围的 session 只计入范围内日期的 token
     if args.since or args.until:

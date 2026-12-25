@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
+from .batches import map_files
+from .codex_files import is_rollout
 from .parser import Session, agy_transcript_home
 from .sources import AGY_DISPLAY_NAME, SourceKind, collect_session_files, parse_file
+
+_FIRST_SEARCH_BATCH = 32
 
 
 def _extract_text(content) -> str:
@@ -108,6 +113,26 @@ def export_session(session: Session, include_tools: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _mentions(needle: str, path: Path) -> bool:
+    try:
+        return any(needle in _extract_text(msg.content).lower() for msg in parse_file(path).messages)
+    except Exception:  # 坏文件里找不到就算没有
+        return False
+
+
+def _find_by_content(keyword: str, newest_first: list[Path]) -> Path | None:
+    """最近的一个提到 keyword 的会话。一批批往前找，找到就停；Codex 归档多，每批比上一批大。"""
+    mentions = partial(_mentions, keyword.lower())
+    start, size = 0, _FIRST_SEARCH_BATCH
+    while batch := newest_first[start:start + size]:
+        found = {path for path, hit in map_files(mentions, filter(is_rollout, batch)) if hit}
+        for path in batch:
+            if path in found or (not is_rollout(path) and mentions(path)):
+                return path
+        start, size = start + size, size * 2
+    return None
+
+
 def find_and_export(keyword: str, output: str | None = None,
                     include_tools: bool = False, *, source: SourceKind | None = None) -> str | None:
     """查找会话并导出
@@ -129,18 +154,7 @@ def find_and_export(keyword: str, output: str | None = None,
 
     # 再按内容搜索
     if not matched:
-        for f in sorted(all_files, key=lambda p: p.stat().st_mtime, reverse=True):
-            try:
-                session = parse_file(f)
-                for msg in session.messages:
-                    text = _extract_text(msg.content)
-                    if keyword.lower() in text.lower():
-                        matched = f
-                        break
-                if matched:
-                    break
-            except Exception:
-                continue
+        matched = _find_by_content(keyword, sorted(all_files, key=lambda p: p.stat().st_mtime, reverse=True))
 
     if not matched:
         return None

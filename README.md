@@ -249,6 +249,22 @@ cc-stats-web                  # Open web dashboard in browser
 cc-stats-app                  # Launch macOS menu bar app
 ```
 
+### Annual token receipt
+
+```bash
+cc-stats --receipt                    # This year, saved as ./token-receipt-YEAR.html
+cc-stats --receipt 2025               # A specific year
+cc-stats --receipt --source codex     # One tool only: codex / claude / agy
+cc-stats --receipt --output ~/Desktop # Save somewhere else (folder or file name)
+```
+
+Prints your year of AI token usage as eight receipts in one offline HTML file. Open it in a browser and save the receipts as 2160×2880 PNGs, one at a time or all at once. Receipt text is in Chinese only for now.
+
+- Counts Codex (including archived and forked sessions, without double counting), Claude Code and Antigravity. Gemini CLI and Cursor are left out because their local records have no reliable token counts.
+- Amounts are what the same usage would cost at official API list prices, not what you paid. Models with no known price count toward tokens but not the amount.
+- Codex compresses old sessions to `.zst`. Reading them needs Python 3.14+ or the `zstd` command; otherwise they are skipped and the receipt says so.
+- Claude Code deletes old transcripts after 30 days by default. Raise `cleanupPeriodDays` in its settings to keep a full year.
+
 ---
 
 ## 🗂️ Data Sources
@@ -260,7 +276,7 @@ All data is read from local files. Nothing is sent over the network.
 | Claude Code | `~/.claude/projects/<project>/<session>.jsonl` |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/<session>.json` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` |
-| Codex CLI | `~/.codex/sessions/*.jsonl` |
+| Codex CLI | `~/.codex/sessions/` and `~/.codex/archived_sessions/`, `.jsonl` and `.jsonl.zst` (compressed files need Python 3.14+ or `zstd`; the macOS app needs `zstd`) |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` |
 | Git Changes | `git log --numstat` in project directory |
 
@@ -273,7 +289,7 @@ Set these environment variables to read source data from custom locations. Use p
 | Variable | Purpose |
 |----------|---------|
 | `CC_STATS_CLAUDE_PROJECTS_DIR` | Claude Code project log directory |
-| `CC_STATS_CODEX_HOME` | Codex home; `sessions/` is read below it |
+| `CC_STATS_CODEX_HOME` | Codex home; `sessions/` and `archived_sessions/` are read below it |
 | `CC_STATS_GEMINI_HOME` | Gemini home; `tmp/*/chats/` is read below it |
 | `CC_STATS_AGY_HOME` | Antigravity CLI home containing `brain/` and `conversation_summaries.db` |
 

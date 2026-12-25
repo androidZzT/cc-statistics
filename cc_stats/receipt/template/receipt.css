@@ -1,0 +1,16 @@
+:root { color-scheme: light; --desk: rgb(247, 196, 46); --ink: #24222a; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #fbf9f3; color: var(--ink); font: 16px/1.6 "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+header { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 14px 24px; background: #fbf9f3; border-bottom: 2px dashed var(--ink); }
+h1 { font-size: 20px; }
+#status { flex: 1; min-width: 12em; font-size: 14px; }
+button, .save { font: inherit; font-weight: 600; color: #fff; background: var(--ink); border: 0; border-radius: 6px; padding: 8px 18px; cursor: pointer; text-decoration: none; text-align: center; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, a:focus-visible { outline: 3px solid rgb(28, 62, 190); outline-offset: 2px; }
+#sheets { list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 24px; padding: 24px; max-width: 1440px; margin: 0 auto; }
+#sheets li { display: flex; flex-direction: column; gap: 10px; }
+#sheets img { display: block; width: 100%; height: auto; aspect-ratio: 3 / 4; background: var(--desk); }
+.save { visibility: hidden; }
+.ready .save { visibility: visible; }
+footer { padding: 8px 24px 40px; text-align: center; font-size: 14px; }
+footer a { color: inherit; }

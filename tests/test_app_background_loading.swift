@@ -111,6 +111,11 @@ extension StatsViewModel {
         precondition(resultPaths.count == 17 && Set(resultPaths) == Set(paths), "Resume must neither lose nor duplicate sessions")
         precondition(completedPaths.isSubset(of: Set(resultPaths)), "Previously loaded sessions must be retained")
         precondition(model.deferredHistoricalFilePaths.isEmpty, "Completed history must clear its pending queue")
+
+        // Opening the panel refreshes files that are still being written; the queued batch then reaches the same files.
+        model.startProgressiveInitialLoad(Array(paths.prefix(3)), sourceAtStart: .codex, projectAtStart: nil)
+        await model.progressiveLoadTask?.value
+        precondition(model.cachedSessions.count == 17, "A session read by a refresh must not be added again")
         model.isPanelVisible = false
         print("Background loading: hidden, cancel, preserve, resume, deduplicate passed")
     }
@@ -123,5 +128,7 @@ struct AppBackgroundLoadingTests {
         try StatsViewModel.testFirstPaintPrioritizesSmallFiles()
         await StatsViewModel.testDiskTaskCancellation()
         try await StatsViewModel.testBackgroundLoading()
+        GitStatsCollectorTests.run()
+        try await CodexArchiveTests.run()
     }
 }

@@ -173,6 +173,11 @@ enum L10n {
         isChinese ? "已加载 \(count) 个会话" : "Loaded \(count) sessions"
     }
 
+    static func unreadArchives(_ count: Int) -> String {
+        isChinese ? "有 \(count) 个压缩记录没读到，装 zstd 后可读"
+            : "\(count) compressed sessions were not read. Install zstd to include them."
+    }
+
     // MARK: - Efficiency
     static var efficiency: String { isChinese ? "效率评分" : "Efficiency" }
     static var codeOutput: String { isChinese ? "代码产出" : "Code Output" }

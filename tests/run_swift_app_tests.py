@@ -17,12 +17,13 @@ def main():
             (sources / model.name).read_text()
             + "\n" + (root / "tests" / "test_app_background_loading.swift").read_text()
         )
+        checks = [str(root / "tests" / name) for name in ("test_codex_archives.swift", "test_git_stats_collector.swift")]
         files = [str(path) for path in sources.rglob("*.swift")
                  if path.name not in {app.name, model.name}]
         binary = directory / "app-tests"
         target = f"{platform.machine()}-apple-macosx12.0"
         subprocess.run([
-            "swiftc", "-target", target, *files, str(app), str(model), "-o", str(binary),
+            "swiftc", "-target", target, *files, str(app), str(model), *checks, "-o", str(binary),
             "-framework", "Cocoa", "-framework", "SwiftUI", "-framework", "Carbon",
             "-framework", "UserNotifications", "-framework", "WebKit", "-lsqlite3",
         ], check=True)

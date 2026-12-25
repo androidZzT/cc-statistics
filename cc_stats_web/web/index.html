@@ -772,6 +772,7 @@ button{cursor:pointer}
     <span id="update-msg"></span>
     <button class="dismiss" onclick="dismissUpdate()" title="关闭" aria-label="关闭更新提示">&times;</button>
   </div>
+  <div class="update-banner" id="archive-notice" role="status"></div>
 
   <header class="top-toolbar">
     <div class="toolbar-row">
@@ -1043,8 +1044,14 @@ function renderProjectSelect(){
   sel.value=currentProject;
 }
 
+function showUnreadArchives(count){
+  const notice=document.getElementById('archive-notice');
+  notice.textContent=count>0?'有 '+Number(count).toLocaleString('en-US')+' 个压缩记录没读到，装 zstd 后可读':'';
+  notice.classList.toggle('show',count>0);
+}
 function renderDashboardPayload(payload){
   const stats=payload.stats||{};
+  showUnreadArchives(payload.unread_archives||0);
   if(stats.error){showError(stats.error);return false;}
   const daily=Array.isArray(payload.daily_stats)?payload.daily_stats:[];
   lastStats=stats;

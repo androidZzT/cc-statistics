@@ -249,6 +249,22 @@ cc-stats-web                  # 浏览器打开 Web 仪表盘
 cc-stats-app                  # 启动 macOS 状态栏应用
 ```
 
+### 年度 Token 账单小票
+
+```bash
+cc-stats --receipt                    # 当年，存到当前目录 token-receipt-年份.html
+cc-stats --receipt 2025               # 指定年份
+cc-stats --receipt --source codex     # 只算一个工具：codex / claude / agy
+cc-stats --receipt --output ~/Desktop # 换个位置（文件夹或文件名都行）
+```
+
+把这一年用 AI 的 token 打成 8 张小票，放在一个不联网的 HTML 文件里。用浏览器打开，可以单张存图，也可以一次全存，图片是 2160×2880 的 PNG。
+
+- 统计 Codex（含归档和分叉出来的会话，不重复算）、Claude Code 和 Antigravity。Gemini CLI 和 Cursor 的本机记录里没有可靠的 token 数，没算进去。
+- 金额是按官网 API 价折算的，不是实付。查不到官网价的模型只算 token，不算钱。
+- Codex 会把旧会话压成 `.zst`，要用 Python 3.14+ 或装了 `zstd` 命令才能读；读不了就跳过，并在小票上写明。
+- Claude Code 默认只留 30 天的记录。想留满一年，把它设置里的 `cleanupPeriodDays` 调大。
+
 ---
 
 ## 🗂️ 数据来源
@@ -260,7 +276,7 @@ cc-stats-app                  # 启动 macOS 状态栏应用
 | Claude Code | `~/.claude/projects/<project>/<session>.jsonl` |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/<session>.json` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` |
-| Codex CLI | `~/.codex/sessions/*.jsonl` |
+| Codex CLI | `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，含 `.jsonl` 和 `.jsonl.zst`（压缩文件需要 Python 3.14+ 或 `zstd` 命令；Mac App 需要 `zstd`） |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` |
 | Git 变更 | 项目目录的 `git log --numstat` |
 
@@ -273,7 +289,7 @@ Antigravity CLI 每个会话读取一份本地 JSONL，优先选用完整日志�
 | 变量 | 作用 |
 |------|------|
 | `CC_STATS_CLAUDE_PROJECTS_DIR` | Claude Code 项目日志目录 |
-| `CC_STATS_CODEX_HOME` | Codex home；读取其下的 `sessions/` |
+| `CC_STATS_CODEX_HOME` | Codex home；读取其下的 `sessions/` 和 `archived_sessions/` |
 | `CC_STATS_GEMINI_HOME` | Gemini home；读取其下的 `tmp/*/chats/` |
 | `CC_STATS_AGY_HOME` | Antigravity CLI 数据目录，包含 `brain/` 和 `conversation_summaries.db` |
 

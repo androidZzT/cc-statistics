@@ -90,6 +90,15 @@ struct DashboardView: View {
                         }
                     }
 
+                    if viewModel.unreadArchives > 0 {
+                        Text(L10n.unreadArchives(viewModel.unreadArchives))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(Theme.amber)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(Theme.amber.opacity(0.12))
+                    }
+
                     if viewModel.selectedSource == .cursor {
                         cursorContent
                     } else {

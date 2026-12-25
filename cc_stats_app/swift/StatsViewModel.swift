@@ -72,6 +72,8 @@ final class StatsViewModel: ObservableObject {
     @Published var burnAlertLevel7d: BurnAlertLevel = .none
     @Published var loadingProgress: Double = 0
     @Published var loadingPhase: String = ""
+    /// 本机没有 zstd、读不了的 Codex 压缩记录数
+    @Published var unreadArchives: Int = 0
 
     enum StatsTab: String, CaseIterable {
         case claudeCode = "Claude Code"
@@ -98,7 +100,7 @@ final class StatsViewModel: ObservableObject {
     nonisolated private static let firstPaintFileBatchSize = 24
     nonisolated private static let fastInitialFileByteThreshold: Int64 = 2 * 1024 * 1024
     private static let progressiveInitialDelayNanoseconds: UInt64 = 2_000_000_000
-    private static let progressiveChunkSize = 8
+    nonisolated private static let progressiveChunkSize = 8
     private static let progressiveChunkPauseNanoseconds: UInt64 = 900_000_000
     private var refreshTimer: Timer?
     private var refreshTask: Task<Void, Never>?
@@ -308,6 +310,11 @@ final class StatsViewModel: ObservableObject {
             fraction: 0.05
         )
 
+        unreadArchives = await Self.runDiskTask(priority: .utility) {
+            [.all, .codex].contains(currentSource) ? CodexParser().unreadArchiveCount() : 0
+        }
+        guard !Task.isCancelled else { return }
+
         let needFullReparse = cachedSessions.isEmpty
             || cachedSource != currentSource
             || cachedProject != currentProject
@@ -375,9 +382,13 @@ final class StatsViewModel: ObservableObject {
                     }
                 }
 
-                let filesForFirstPaint = initialFiles
+                let (dueFiles, laterFiles) = (initialFiles, deferredFiles)
+                let kin = await Self.runDiskTask(priority: .utility) { Self.codexKin(of: dueFiles, among: laterFiles) }
+                let filesForFirstPaint = initialFiles + kin
+                let early = Set(kin)
+                deferredFiles.removeAll { early.contains($0) }
                 let (firstBatch, remaining) = await Self.runDiskTask(priority: .utility) {
-                    Self.firstPaintBatches(filesForFirstPaint)
+                    Self.waitForKin(Self.firstPaintBatches(filesForFirstPaint))
                 }
                 guard !Task.isCancelled else { return }
 
@@ -454,10 +465,8 @@ final class StatsViewModel: ObservableObject {
             cachedProjects = loadedProjects
 
             // 如果没有任何文件变化，纯缓存命中，直接 return
-            let removedAgyFiles = Set(oldModTimes.keys.filter {
-                currentModTimes[$0] == nil && AgyParser.conversationID(for: $0) != nil
-            })
-            guard !changedFiles.isEmpty || !removedAgyFiles.isEmpty else {
+            let removedFiles = Self.disappearedFiles(from: Array(oldModTimes.keys), now: Array(currentModTimes.keys))
+            guard !changedFiles.isEmpty || !removedFiles.isEmpty else {
                 updateLoadingProgress(
                     stage: L10n.loadingAggregating,
                     detail: L10n.loadingNoChanges,
@@ -468,15 +477,20 @@ final class StatsViewModel: ObservableObject {
 
             // 只解析变化的文件
             updateLoadingProgress(0.52, phase: Self.loadingText(zh: "解析新增会话", en: "Parsing changes"))
+            let pendingFiles = deferredHistoricalFilePaths
+            let filesToRead = await Self.runDiskTask(priority: .userInitiated) {
+                Self.withPendingKin(changedFiles, pending: pendingFiles)
+            }
+            guard !Task.isCancelled else { return }
             let newSessions = await parseFilesWithProgress(
-                changedFiles, source: currentSource, compactForMemory: true,
+                filesToRead, source: currentSource, compactForMemory: true,
                 priority: .userInitiated, stage: L10n.loadingRemaining,
                 baseProgress: 0.52, progressSpan: 0.25, chunkSize: 8
             )
             guard !Task.isCancelled else { return }
 
             // 将变化文件的路径收集为 Set，用于替换/追加
-            let changedPaths = Set(changedFiles).union(removedAgyFiles)
+            let changedPaths = Set(filesToRead).union(removedFiles)
 
             // 移除旧的同路径 session，追加新解析的 session
             var updated = cachedSessions.filter { !changedPaths.contains($0.filePath) }
@@ -542,6 +556,46 @@ final class StatsViewModel: ObservableObject {
         }
 
         return parsed
+    }
+
+    /// 和这些会话抄过同一段用量的其他 Codex 会话。要一起读，才认得出哪些用量是抄来的。
+    nonisolated private static func codexKin(of paths: [String], among others: [String]) -> [String] {
+        CodexHeads.shared.relatives(of: paths.filter(CodexArchive.isRollout), among: others.filter(CodexArchive.isRollout))
+    }
+
+    /// 变了的文件，加上还没轮到读的亲属。不一起读的话，新分叉抄来的老用量会算成今天的。
+    nonisolated static func withPendingKin(_ changed: [String], pending: [String]) -> [String] {
+        changed + codexKin(of: changed, among: pending)
+    }
+
+    /// 首屏只读一小部分文件。父会话还没轮到的先不读，不然会把抄来的用量算进今天。
+    nonisolated private static func waitForKin(_ batches: ([String], [String])) -> ([String], [String]) {
+        let (first, remaining) = batches
+        let families = CodexHeads.shared.families(of: (first + remaining).filter(CodexArchive.isRollout))
+        let later = Set(remaining.compactMap { families[$0] })
+        let waiting = Set(first.filter { families[$0].map(later.contains) ?? false })
+        return (first.filter { !waiting.contains($0) }, first.filter(waiting.contains) + remaining)
+    }
+
+    /// 压缩的归档几十个共用一个 zstd 进程，一批可以比普通文件多放些。
+    nonisolated private static func nextChunkEnd(_ paths: [String], from start: Int) -> Int {
+        let share = CodexParser.archivesPerProcess / progressiveChunkSize
+        var room = CodexParser.archivesPerProcess
+        var end = start
+        while end < paths.count {
+            room -= CodexArchive.isPacked(paths[end]) ? 1 : share
+            if room < 0 { break }
+            end += 1
+        }
+        return max(end, start + 1)
+    }
+
+    /// 读一批，顺带说明是不是全从缓存里来的：没真的去读，就不用停下来让出 CPU。
+    private static func loadChunk(_ paths: [String], source: DataSource) async -> (sessions: [Session], remembered: Bool) {
+        await runDiskTask(priority: .utility) {
+            let remembered = paths.allSatisfy(CodexArchiveStore.holds)
+            return (parseSessions(forFiles: paths, source: source, compactForMemory: true), remembered)
+        }
     }
 
     private static func initialLoadCutoff(for filter: TimeFilter) -> Date? {
@@ -625,11 +679,11 @@ final class StatsViewModel: ObservableObject {
                 + agyParser.findAllProjects()
             if let project = project {
                 sessions = claudeParser.parseSessions(forProject: project.path)
-                    + codexParser.parseSessions(forProject: project.path)
+                    + codexParser.parseSessionFiles(codexParser.sessionFilePaths(forProject: project.path), compact: true)
                     + geminiParser.parseSessions(forProject: project.path)
             } else {
                 sessions = claudeParser.parseAllSessions()
-                    + codexParser.parseAllSessions()
+                    + codexParser.parseSessionFiles(codexParser.allSessionFilePaths(), compact: true)
                     + geminiParser.parseAllSessions()
             }
         case .claudeCode:
@@ -641,11 +695,8 @@ final class StatsViewModel: ObservableObject {
             }
         case .codex:
             projects = codexParser.findAllProjects()
-            if let project = project {
-                sessions = codexParser.parseSessions(forProject: project.path)
-            } else {
-                sessions = codexParser.parseAllSessions()
-            }
+            let paths = project.map { codexParser.sessionFilePaths(forProject: $0.path) } ?? codexParser.allSessionFilePaths()
+            sessions = codexParser.parseSessionFiles(paths, compact: true)
         case .gemini:
             projects = geminiParser.findAllProjects()
             if let project = project {
@@ -678,6 +729,11 @@ final class StatsViewModel: ObservableObject {
         return (projects, sessions, modTimes)
     }
 
+    /// 不在了的会话文件。Codex 的会话写完会压缩或挪进归档目录，旧路径不撤掉就会算两遍。
+    nonisolated static func disappearedFiles(from old: [String], now: [String]) -> Set<String> {
+        Set(old).subtracting(now).filter { CodexArchive.isRollout($0) || AgyParser.conversationID(for: $0) != nil }
+    }
+
     /// 增量检查：收集当前文件修改时间，与旧快照对比，返回变化文件列表。
     nonisolated private static func incrementalCheckForSource(
         _ source: DataSource,
@@ -699,9 +755,9 @@ final class StatsViewModel: ObservableObject {
                 + geminiParser.findAllProjects()
                 + agyParser.findAllProjects()
             if let project = project {
-                // Claude 按 project 目录筛选；Codex/Gemini 按 project 后过滤，需收集全量文件
+                // Claude 和 Codex 只看这个项目的；Gemini 按 project 后过滤，需收集全量文件
                 allFilePaths = claudeParser.allSessionFilePaths(forProject: project.path)
-                    + codexParser.allSessionFilePaths()
+                    + codexParser.sessionFilePaths(forProject: project.path)
                     + geminiParser.allSessionFilePaths()
             } else {
                 allFilePaths = claudeParser.allSessionFilePaths()
@@ -717,7 +773,8 @@ final class StatsViewModel: ObservableObject {
             }
         case .codex:
             projects = codexParser.findAllProjects()
-            allFilePaths = codexParser.allSessionFilePaths()
+            allFilePaths = project.map { codexParser.sessionFilePaths(forProject: $0.path) }
+                ?? codexParser.allSessionFilePaths()
         case .gemini:
             projects = geminiParser.findAllProjects()
             allFilePaths = geminiParser.allSessionFilePaths()
@@ -773,15 +830,24 @@ final class StatsViewModel: ObservableObject {
         var parsed: [Session] = []
         parsed.reserveCapacity(files.count)
 
+        // Codex 的一批一起读：压缩的归档共用一个 zstd 进程
+        let codexFiles = files.filter(isCodexFile)
+        let codexSessions = Dictionary(
+            codexParser.parseSessionFiles(codexFiles, compact: compactForMemory).map { ($0.filePath, $0) },
+            uniquingKeysWith: { $1 }
+        )
+
         for filePath in files {
             if Task.isCancelled { break }
+            if let session = codexSessions[filePath] {
+                parsed.append(compactForMemory ? compactSession(session) : session)
+                continue
+            }
             let session: Session? = autoreleasepool {
                 if AgyParser.conversationID(for: filePath) != nil {
                     return agyParser.parseSessionFile(atPath: filePath)
                 } else if filePath.contains("/.claude/") {
                     return claudeParser.parseSessionFile(atPath: filePath)
-                } else if filePath.contains("/.codex/") {
-                    return codexParser.parseSessionFile(atPath: filePath)
                 } else if filePath.contains("/.gemini/") {
                     return geminiParser.parseSessionFile(atPath: filePath)
                 }
@@ -791,6 +857,10 @@ final class StatsViewModel: ObservableObject {
             parsed.append(compactForMemory ? compactSession(session) : session)
         }
         return parsed
+    }
+
+    nonisolated private static func isCodexFile(_ path: String) -> Bool {
+        CodexArchive.isRollout(path) || path.contains("/.codex/")
     }
 
     // MARK: - Memory Compaction
@@ -835,7 +905,8 @@ final class StatsViewModel: ObservableObject {
         return Session(
             filePath: session.filePath,
             messages: compactedMessages,
-            projectPath: session.projectPath
+            projectPath: session.projectPath,
+            usage: session.usage
         )
     }
 
@@ -850,10 +921,10 @@ final class StatsViewModel: ObservableObject {
         if let newLines = call.input["__new_lines"] as? Int { input["__new_lines"] = newLines }
         if let contentLines = call.input["__content_lines"] as? Int { input["__content_lines"] = contentLines }
 
-        if call.name == "Write" {
+        if call.name == "Write", input["__content_lines"] == nil {
             let content = call.input["content"] as? String ?? ""
             input["__content_lines"] = fastLineCount(content)
-        } else if call.name == "Edit" {
+        } else if call.name == "Edit", input["__new_lines"] == nil {
             let oldString = call.input["old_string"] as? String ?? ""
             var newString = call.input["new_string"] as? String ?? ""
             if oldString.isEmpty && newString.isEmpty {
@@ -913,7 +984,8 @@ final class StatsViewModel: ObservableObject {
             fraction: lightweight ? 0.51 : 0.82
         )
 
-        let sessions = cachedSessions
+        let loadedSessions = cachedSessions
+        let loadedProject = cachedProject
         let loadedProjects = cachedProjects
         let currentFilter = timeFilter
         let currentSource = selectedSource
@@ -923,15 +995,16 @@ final class StatsViewModel: ObservableObject {
         let previousTodaySessions = todaySessions
 
         let result: FilterResult = await Task.detached(priority: .userInitiated) {
+            // 选了项目时，项目外的亲属会话只用来认出抄来的用量，不算进这个项目
+            let sessions = CodexLedger.settle(loadedSessions).filter { session in
+                loadedProject == nil || !CodexArchive.isRollout(session.filePath)
+                    || session.projectPath == loadedProject?.path
+            }
+
             // 按时间范围过滤 sessions
             var filteredSessions = sessions
             if let startDate = currentFilter.startDate {
-                filteredSessions = sessions.filter { session in
-                    session.messages.contains { msg in
-                        if let ts = msg.timestamp { return ts >= startDate }
-                        return false
-                    }
-                }
+                filteredSessions = sessions.filter { $0.isActive(since: startDate) }
             }
 
             let stats = SessionAnalyzer.analyze(
@@ -1050,8 +1123,7 @@ final class StatsViewModel: ObservableObject {
 
         for session in sessions {
             var seenDays = Set<Int>()
-            for msg in session.messages {
-                guard let ts = msg.timestamp, ts >= rangeStart else { continue }
+            for ts in session.times(since: rangeStart) {
                 let dayOffset = calendar.dateComponents([.day], from: rangeStart, to: ts).day ?? 0
                 guard dayOffset >= 0 && dayOffset < 14 else { continue }
                 seenDays.insert(dayOffset)
@@ -1150,35 +1222,24 @@ final class StatsViewModel: ObservableObject {
 
             try? await Task.sleep(nanoseconds: Self.progressiveInitialDelayNanoseconds)
 
-            let chunkSize = Self.progressiveChunkSize
             var idx = 0
             var didAppend = false
 
             while idx < filePaths.count {
                 if Task.isCancelled { return }
-                let end = min(idx + chunkSize, filePaths.count)
+                let end = Self.nextChunkEnd(filePaths, from: idx)
                 let chunk = Array(filePaths[idx..<end])
                 self.deferredInitialFilePaths = Array(filePaths[idx..<filePaths.count])
-                let parseTask = Task.detached(priority: .utility) {
-                    Self.parseSessions(forFiles: chunk, source: sourceAtStart, compactForMemory: true)
-                }
-                let parsedChunk = await withTaskCancellationHandler {
-                    await parseTask.value
-                } onCancel: {
-                    parseTask.cancel()
-                }
+                let (parsedChunk, remembered) = await Self.loadChunk(chunk, source: sourceAtStart)
                 if Task.isCancelled { return }
                 guard self.selectedSource == sourceAtStart, self.selectedProject == projectAtStart else { return }
                 guard self.isPanelVisible else { return }
 
-                if !parsedChunk.isEmpty {
-                    self.cachedSessions.append(contentsOf: parsedChunk)
-                    didAppend = true
-                }
+                didAppend = self.addNewSessions(parsedChunk) || didAppend
 
                 idx = end
                 self.deferredInitialFilePaths = Array(filePaths[idx..<filePaths.count])
-                try? await Task.sleep(nanoseconds: Self.progressiveChunkPauseNanoseconds)
+                if !remembered { try? await Task.sleep(nanoseconds: Self.progressiveChunkPauseNanoseconds) }
             }
 
             guard didAppend else { return }
@@ -1187,6 +1248,15 @@ final class StatsViewModel: ObservableObject {
             Self.releaseMemoryPressureIfPossible()
             await self.applyFilterAndUpdate()
         }
+    }
+
+    /// 排队等着读的文件要是还在写，自动刷新可能已经先读过了，不能再加一份。返回有没有加进去新的。
+    @discardableResult
+    private func addNewSessions(_ sessions: [Session]) -> Bool {
+        let known = Set(cachedSessions.map(\.filePath))
+        let fresh = sessions.filter { !known.contains($0.filePath) }
+        cachedSessions += fresh
+        return !fresh.isEmpty
     }
 
     private func triggerProgressiveInitialLoadIfNeeded() {
@@ -1204,25 +1274,25 @@ final class StatsViewModel: ObservableObject {
 
     private func triggerDeferredHistoricalLoadIfNeeded() {
         // Keep menu-bar startup lightweight. Historical backfill can be expensive
-        // on large Codex datasets, so only run it when the visible dashboard
-        // explicitly needs all-time history.
-        guard didFinishInitialRefresh else { return }
-        guard isPanelVisible, timeFilter == .all else { return }
+        // on large Codex datasets, so only read what the visible dashboard needs:
+        // everything for all-time, files touched since the start date otherwise.
+        guard didFinishInitialRefresh, isPanelVisible else { return }
         guard historicalLoadTask == nil else { return }
-        guard !deferredHistoricalFilePaths.isEmpty else { return }
 
         let cachedPaths = Set(cachedSessions.map(\.filePath))
-        let deferredPaths = deferredHistoricalFilePaths.filter { !cachedPaths.contains($0) }
-        guard !deferredPaths.isEmpty else {
-            deferredHistoricalFilePaths = []
-            return
+        deferredHistoricalFilePaths.removeAll { cachedPaths.contains($0) }
+        let start = timeFilter.startDate ?? .distantPast
+        let (duePaths, laterPaths) = deferredHistoricalFilePaths.reduce(into: ([String](), [String]())) {
+            // 不知道什么时候改过的也读，不能漏
+            if (cachedFileModTimes[$1] ?? .distantFuture) >= start { $0.0.append($1) } else { $0.1.append($1) }
         }
+        guard !duePaths.isEmpty else { return }
         let sourceAtStart = selectedSource
         let projectAtStart = selectedProject
         let loadID = UUID()
         historicalLoadID = loadID
 
-        historicalLoadTask = Task { [deferredPaths] in
+        historicalLoadTask = Task { [duePaths, laterPaths] in
             defer {
                 // A canceled task must not clear a newer load's handle.
                 if self.historicalLoadID == loadID {
@@ -1231,31 +1301,23 @@ final class StatsViewModel: ObservableObject {
                 }
             }
 
-            var existingPaths = Set(self.cachedSessions.map(\.filePath))
-            let chunkSize = Self.progressiveChunkSize
+            let kin = await Self.runDiskTask(priority: .utility) { Self.codexKin(of: duePaths, among: laterPaths) }
+            let deferredPaths = duePaths + kin
             var idx = 0
 
             while idx < deferredPaths.count {
                 guard !Task.isCancelled, self.isPanelVisible else { return }
-                let end = min(idx + chunkSize, deferredPaths.count)
+                let end = Self.nextChunkEnd(deferredPaths, from: idx)
                 let chunk = Array(deferredPaths[idx..<end])
-                let parseTask = Task.detached(priority: .utility) {
-                    Self.parseSessions(forFiles: chunk, source: sourceAtStart, compactForMemory: true)
-                }
-                let parsedChunk = await withTaskCancellationHandler {
-                    await parseTask.value
-                } onCancel: {
-                    parseTask.cancel()
-                }
+                let (parsedChunk, remembered) = await Self.loadChunk(chunk, source: sourceAtStart)
                 guard !Task.isCancelled, self.isPanelVisible else { return }
                 guard self.selectedSource == sourceAtStart, self.selectedProject == projectAtStart else { return }
 
                 // Commit completed chunks so closing/reopening the panel resumes
                 // pending files instead of discarding work or losing history.
-                for session in parsedChunk where existingPaths.insert(session.filePath).inserted {
-                    self.cachedSessions.append(session)
-                }
+                self.addNewSessions(parsedChunk)
                 idx = end
+                if remembered { continue }
                 do {
                     try await Task.sleep(nanoseconds: Self.progressiveChunkPauseNanoseconds)
                 } catch {
@@ -1266,10 +1328,14 @@ final class StatsViewModel: ObservableObject {
             guard !Task.isCancelled, self.isPanelVisible else { return }
             // Empty or malformed files have also been attempted; do not keep
             // retrying them on every refresh when they yield no Session.
-            let completedPaths = existingPaths.union(deferredPaths)
+            let completedPaths = Set(self.cachedSessions.map(\.filePath)).union(deferredPaths)
             self.deferredHistoricalFilePaths.removeAll { completedPaths.contains($0) }
             Self.releaseMemoryPressureIfPossible()
             await self.applyFilterAndUpdate()
+            // 读的时候可能又换成了更长的时间范围，接着读剩下的
+            guard self.historicalLoadID == loadID else { return }
+            self.historicalLoadTask = nil
+            self.triggerDeferredHistoricalLoadIfNeeded()
         }
     }
 
@@ -1332,33 +1398,18 @@ final class StatsViewModel: ObservableObject {
     // MARK: - Git Stats Lazy Loading
 
     /// Trigger background git stats collection for sessions with a project path.
-    /// When each session's git stats arrive, merge them into the published `stats`.
+    /// When a repository's git stats arrive, merge them into the published `stats`.
     private func triggerGitStatsCollection(for sessions: [Session]) {
-        let sessionsWithProject = sessions.filter { $0.projectPath != nil }
-        guard !sessionsWithProject.isEmpty else { return }
-
-        for session in sessionsWithProject {
-            GitStatsCollector.shared.collect(for: session) { [weak self] _, result in
-                guard let self, result != .zero else { return }
-                self.mergeGitStats()
-            }
+        mergeGitStats()  // 已经查过的先补上
+        GitStatsCollector.shared.collect(for: sessions) { [weak self] in
+            self?.mergeGitStats()
         }
     }
 
     /// Re-merge git stats from cache into the current stats snapshot.
     private func mergeGitStats() {
         guard let current = self.stats else { return }
-        var commits = 0
-        var additions = 0
-        var deletions = 0
-
-        for session in currentFilteredSessions {
-            if let cached = GitStatsCollector.shared.cached(for: session) {
-                commits += cached.commits
-                additions += cached.additions
-                deletions += cached.deletions
-            }
-        }
+        let git = GitStatsCollector.shared.cachedTotal(for: currentFilteredSessions)
 
         let updated = SessionStats(
             userInstructions: current.userInstructions,
@@ -1369,9 +1420,9 @@ final class StatsViewModel: ObservableObject {
             codeChanges: current.codeChanges,
             tokenUsage: current.tokenUsage,
             sessionCount: current.sessionCount,
-            gitCommits: commits,
-            gitAdditions: additions,
-            gitDeletions: deletions,
+            gitCommits: git.commits,
+            gitAdditions: git.additions,
+            gitDeletions: git.deletions,
             skillStats: current.skillStats
         )
 

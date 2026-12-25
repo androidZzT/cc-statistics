@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import subprocess
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, NamedTuple
 
 from .parser import Message, Session, ToolCall
 from .pricing import match_model_pricing
@@ -86,7 +89,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 IDLE_THRESHOLD = timedelta(minutes=5)
 
 
-def _parse_ts(ts: str) -> datetime | None:
+def parse_timestamp(ts: str) -> datetime | None:
     """解析 ISO 格式或毫秒时间戳"""
     if not ts:
         return None
@@ -100,9 +103,15 @@ def _parse_ts(ts: str) -> datetime | None:
         return None
 
 
+def model_name(message: Message) -> str:
+    """用量记在哪个模型名下；没写清楚的归到 unknown。"""
+    model = message.model or ""
+    return "unknown" if not model or model.startswith("<") else model
+
+
 def _get_local_date(ts: str) -> str | None:
     """从消息时间戳提取本地日期字符串 (YYYY-MM-DD)"""
-    dt = _parse_ts(ts)
+    dt = parse_timestamp(ts)
     if dt is None:
         return None
     return dt.astimezone().strftime("%Y-%m-%d")
@@ -110,7 +119,7 @@ def _get_local_date(ts: str) -> str | None:
 
 def _get_local_minute(ts: str) -> str | None:
     """从消息时间戳提取本地分钟字符串 (YYYY-MM-DD HH:MM)"""
-    dt = _parse_ts(ts)
+    dt = parse_timestamp(ts)
     if dt is None:
         return None
     return dt.astimezone().strftime("%Y-%m-%d %H:%M")
@@ -339,29 +348,103 @@ _AI_COMMIT_MARKERS = [
 ]
 
 
+class _Commit(NamedTuple):
+    time: int  # 提交时间，秒
+    is_ai: bool
+    changes: tuple[tuple[str, int, int], ...]  # 语言、新增、删除
+
+
+_GIT_THREADS = 4
+_GIT_MARGIN = timedelta(minutes=1)
+_GIT_TIMEOUT_SECONDS = 30
+_GIT_SHORT_TIMEOUT_SECONDS = 10
+
+
 def _collect_git_stats(
     project_path: str,
     start_time: datetime,
     end_time: datetime,
 ) -> GitStats:
     """通过 git log 收集会话时间段内的 commit 变更统计，区分 AI/人工 commit"""
+    return _sum_commits(_read_commits(project_path, start_time, end_time) or [])
+
+
+def attach_git_stats(all_stats: list[SessionStats]) -> list[SessionStats]:
+    """给一批会话补上 git 统计。一个仓库只跑一次 git log，再按各会话的时间段分。"""
+    by_repo: dict[str, list[SessionStats]] = defaultdict(list)
+    for stats in all_stats:
+        if stats.project_path and stats.start_time and stats.end_time:
+            by_repo[stats.project_path].append(stats)
+
+    with ThreadPoolExecutor(_GIT_THREADS) as pool:
+        commits = dict(zip(by_repo, pool.map(_commits_around, by_repo, by_repo.values())))
+    return [_with_git(stats, commits.get(stats.project_path, [])) for stats in all_stats]
+
+
+def _commits_around(project_path: str, sessions: list[SessionStats]) -> list[_Commit]:
+    """这些会话期间的提交，按时间排好。"""
+    spans = _merged_spans([(s.start_time, s.end_time) for s in sessions if s.start_time and s.end_time])
+    commits = _read_commits(project_path, spans[0][0], spans[-1][1], timeout=_GIT_TIMEOUT_SECONDS)
+    if commits is None and len(spans) > 1:  # 仓库太大，整段一次查不完：只查有会话的那几段
+        commits = [commit for start, end in spans for commit in _read_commits(project_path, start, end) or []]
+    return sorted(commits or [], key=lambda commit: commit.time)
+
+
+def _merged_spans(spans: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """按时间排好，挨着的合成一段：查的时候前后各放宽 1 分钟，不合并会把同一个提交查出两次。"""
+    merged: list[tuple[datetime, datetime]] = []
+    for start, end in sorted(spans):
+        if merged and start - merged[-1][1] <= 3 * _GIT_MARGIN:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _with_git(stats: SessionStats, commits: list[_Commit]) -> SessionStats:
+    if not commits or not stats.start_time or not stats.end_time:
+        return stats
+    since, until = _git_window(stats.start_time, stats.end_time)
+    first = bisect_left(commits, int(since.timestamp()), key=lambda commit: commit.time)
+    last = bisect_right(commits, int(until.timestamp()), key=lambda commit: commit.time)
+    git = _sum_commits(commits[first:last])
+    if not git.commit_count:
+        return stats
+    return replace(stats, **_git_fields(git))
+
+
+def _git_fields(git: GitStats) -> dict[str, Any]:
+    return {
+        "git_available": True,
+        "git_total_added": git.total_added,
+        "git_total_removed": git.total_removed,
+        "git_commit_count": git.commit_count,
+        "git_ai_commit_count": git.ai_commit_count,
+        "git_ai_added": git.ai_added,
+        "git_ai_removed": git.ai_removed,
+        "git_lines_by_lang": git.lines_by_lang,
+    }
+
+
+def _git_window(start_time: datetime, end_time: datetime) -> tuple[datetime, datetime]:
+    """转为本地时间，前后各扩展 1 分钟避免边界问题"""
+    return (start_time - _GIT_MARGIN).astimezone(), (end_time + _GIT_MARGIN).astimezone()
+
+
+def _read_commits(
+    project_path: str, start_time: datetime, end_time: datetime, *, timeout: int = _GIT_SHORT_TIMEOUT_SECONDS,
+) -> list[_Commit] | None:
+    """这段时间的提交；没查完就超时返回 None。"""
     repo_dir = Path(project_path)
-    if not (repo_dir / ".git").exists() and not (repo_dir / ".git").is_file():
-        return GitStats()
-
-    # 转为本地时间，前后各扩展 1 分钟避免边界问题
-    local_start = (start_time - timedelta(minutes=1)).astimezone()
-    local_end = (end_time + timedelta(minutes=1)).astimezone()
-    since = local_start.strftime("%Y-%m-%dT%H:%M:%S")
-    until = local_end.strftime("%Y-%m-%dT%H:%M:%S")
-
-    # 用 --format 分隔 hash 和 commit body（用 %x00 作为分隔符）
+    if not (repo_dir / ".git").exists():
+        return []
+    since, until = (moment.strftime("%Y-%m-%dT%H:%M:%S") for moment in _git_window(start_time, end_time))
     try:
         result = subprocess.run(
             [
                 "git", "log",
                 "--numstat",
-                "--format=%x00%H%n%B%x00",
+                "--format=%x00%ct%n%B%x00",
                 f"--since={since}",
                 f"--until={until}",
             ],
@@ -370,81 +453,46 @@ def _collect_git_stats(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=timeout,
         )
-        if result.returncode != 0:
-            return GitStats()
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return GitStats()
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    # 每个 commit 是 \0时间\n正文\0 加上后面的 numstat
+    pieces = result.stdout.split("\x00")
+    return [_parse_commit(header, numstat) for header, numstat in zip(pieces[1::2], pieces[2::2])]
 
-    stats = GitStats()
-    lang_stats: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"added": 0, "removed": 0}
+
+def _parse_commit(header: str, numstat: str) -> _Commit:
+    seconds, _, message = header.partition("\n")
+    lower = message.lower()
+    changes = []
+    for line in numstat.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():  # 二进制文件是 "-"
+            changes.append((_detect_lang(parts[2]), int(parts[0]), int(parts[1])))
+    return _Commit(
+        int(seconds) if seconds.isdigit() else 0,
+        any(marker in lower for marker in _AI_COMMIT_MARKERS),
+        tuple(changes),
     )
 
-    # 按 commit 分段解析
-    is_ai_commit = False
-    commit_added = 0
-    commit_removed = 0
 
-    for line in result.stdout.splitlines():
-        line_stripped = line.strip()
-        if not line_stripped:
-            continue
-
-        # 检测 commit 分隔符（\x00HASH\n...body...\x00）
-        if "\x00" in line:
-            # 先结算上一个 commit 的统计
-            if stats.commit_count > 0 and is_ai_commit:
-                stats.ai_added += commit_added
-                stats.ai_removed += commit_removed
-
-            # 提取 commit body，判断是否 AI commit
-            clean = line.replace("\x00", "")
-            if len(clean) >= 40:
-                stats.commit_count += 1
-                commit_added = 0
-                commit_removed = 0
-                is_ai_commit = False
-            # 检查 body 中的 AI 标记
-            lower = line.lower()
-            if any(marker in lower for marker in _AI_COMMIT_MARKERS):
-                is_ai_commit = True
-                stats.ai_commit_count += 1
-            continue
-
-        # 检查非分隔行中的 AI 标记（commit body 可能跨多行）
-        lower = line_stripped.lower()
-        if any(marker in lower for marker in _AI_COMMIT_MARKERS):
-            if not is_ai_commit:
-                is_ai_commit = True
-                stats.ai_commit_count += 1
-
-        # numstat 行：added\tremoved\tfile_path
-        parts = line_stripped.split("\t")
-        if len(parts) == 3:
-            added_str, removed_str, file_path = parts
-            if added_str == "-" or removed_str == "-":
-                continue
-            try:
-                added = int(added_str)
-                removed = int(removed_str)
-            except ValueError:
-                continue
+def _sum_commits(commits: list[_Commit]) -> GitStats:
+    stats = GitStats(commit_count=len(commits), ai_commit_count=sum(commit.is_ai for commit in commits))
+    by_lang: dict[str, dict[str, int]] = defaultdict(lambda: {"added": 0, "removed": 0})
+    for commit in commits:
+        for lang, added, removed in commit.changes:
             stats.total_added += added
             stats.total_removed += removed
-            commit_added += added
-            commit_removed += removed
-            lang = _detect_lang(file_path)
-            lang_stats[lang]["added"] += added
-            lang_stats[lang]["removed"] += removed
-
-    # 结算最后一个 commit
-    if is_ai_commit:
-        stats.ai_added += commit_added
-        stats.ai_removed += commit_removed
-
-    stats.lines_by_lang = dict(lang_stats)
+            stats.ai_added += added if commit.is_ai else 0
+            stats.ai_removed += removed if commit.is_ai else 0
+            by_lang[lang]["added"] += added
+            by_lang[lang]["removed"] += removed
+    stats.lines_by_lang = dict(by_lang)
     return stats
 
 
@@ -488,7 +536,7 @@ def analyze_session(session: Session, *, include_git: bool = True) -> SessionSta
     timed_msgs: list[tuple[datetime, str]] = []
 
     for msg in session.messages:
-        ts = _parse_ts(msg.timestamp)
+        ts = parse_timestamp(msg.timestamp)
         if not ts:
             continue
 
@@ -497,7 +545,7 @@ def analyze_session(session: Session, *, include_git: bool = True) -> SessionSta
                 timed_msgs.append((ts, "user_tool"))
             else:
                 timed_msgs.append((ts, "user_real"))
-        elif msg.role == "assistant":
+        elif msg.role == "assistant" and not msg.is_usage_only:
             timed_msgs.append((ts, "assistant"))
 
         # -------- 1. 用户指令数 --------
@@ -543,7 +591,7 @@ def analyze_session(session: Session, *, include_git: bool = True) -> SessionSta
                         su.unknown_count += 1
 
                     # 时间分布
-                    call_ts = _parse_ts(tc.timestamp) or ts
+                    call_ts = parse_timestamp(tc.timestamp) or ts
                     stats.skill_calls.append((call_ts, skill_name, tool_result_errors.get(tc.tool_use_id)))
                     if call_ts:
                         local_ts = call_ts.astimezone()
@@ -601,9 +649,7 @@ def analyze_session(session: Session, *, include_git: bool = True) -> SessionSta
                 stats.token_usage.cache_read_input_tokens += cache_read
                 stats.token_usage.cache_creation_input_tokens += cache_create
 
-                model = msg.model or ""
-                if not model or model.startswith("<"):
-                    model = "unknown"
+                model = model_name(msg)
                 if model not in stats.token_by_model:
                     stats.token_by_model[model] = TokenUsage()
                 m = stats.token_by_model[model]
@@ -729,14 +775,7 @@ def analyze_session(session: Session, *, include_git: bool = True) -> SessionSta
             session.project_path, stats.start_time, stats.end_time
         )
         if git.commit_count > 0:
-            stats.git_available = True
-            stats.git_total_added = git.total_added
-            stats.git_total_removed = git.total_removed
-            stats.git_commit_count = git.commit_count
-            stats.git_ai_commit_count = git.ai_commit_count
-            stats.git_ai_added = git.ai_added
-            stats.git_ai_removed = git.ai_removed
-            stats.git_lines_by_lang = git.lines_by_lang
+            stats = replace(stats, **_git_fields(git))
 
     # -------- 9. 编码节奏分析 --------
     if stats.start_time:

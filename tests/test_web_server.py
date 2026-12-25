@@ -9,6 +9,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from cc_stats import codex_stats
 from cc_stats.analyzer import SessionStats, TokenUsage
 from cc_stats_web import server as web_server
 from cc_stats_web.server import (
@@ -707,13 +708,13 @@ def test_get_stats_prefilters_old_mtime_before_parsing(
     os.utime(recent_file, (recent_epoch, recent_epoch))
 
     parsed: list[Path] = []
-    original_parse = web_server._parse_session_file
+    original_parse = codex_stats.parse_codex_jsonl
 
-    def tracking_parse(path: Path):
+    def tracking_parse(path: Path, **kwargs):
         parsed.append(path)
-        return original_parse(path)
+        return original_parse(path, **kwargs)
 
-    monkeypatch.setattr(web_server, "_parse_session_file", tracking_parse)
+    monkeypatch.setattr(codex_stats, "parse_codex_jsonl", tracking_parse)
 
     stats = web_server._get_stats(source="codex", since_days=1)
 
@@ -785,6 +786,19 @@ def test_project_filter_with_source_disambiguates_shared_cwd(
     assert gemini_file not in files
     assert stats["session_count"] == 1
     assert stats["user_message_count"] == 1
+
+
+def test_one_malformed_gemini_file_does_not_break_a_project(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    _, _, gemini_home = _set_source_homes(monkeypatch, tmp_path)
+    project_dir = tmp_path / "gemini-app"
+    good = _write_gemini_session(gemini_home, "gemini-a", project_dir)
+    for index, text in enumerate(("[]", "null", '{"messages": [1, 2]}')):
+        good.with_name(f"session-bad-{index}.json").write_text(text, encoding="utf-8")
+
+    assert good in _collect_session_files(str(project_dir), source="gemini")
 
 
 def test_collect_session_files_filters_claude_by_project_directory_key(

@@ -1,6 +1,6 @@
 [package]
 name = "cc-stats-tauri"
-version = "1.2.0"
+version = "1.3.0"
 description = "Windows tray shell for CC Statistics"
 authors = ["androidZzT"]
 license = "MIT"

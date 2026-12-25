@@ -108,7 +108,8 @@ class SessionAnalyzer {
         let toolCalls = countToolCalls(messages)
         let duration = calculateDuration(messages)
         let codeChanges = collectCodeChanges(messages)
-        let tokenUsage = aggregateTokenUsage(messages)
+        let usage = session.usage.filter { ($0.time >= since ?? .distantPast) && ($0.time < until ?? .distantFuture) }
+        let tokenUsage = aggregateTokenUsage(messages, usage)
         let skillStats = collectSkillStats(messages)
 
         return SessionStats(
@@ -367,11 +368,14 @@ class SessionAnalyzer {
 
     // MARK: - Token Usage
 
-    private static func aggregateTokenUsage(_ messages: [Message]) -> [String: TokenDetail] {
+    private static func aggregateTokenUsage(_ messages: [Message], _ events: [UsageEvent]) -> [String: TokenDetail] {
         var usage: [String: TokenDetail] = [:]
         for msg in messages {
             guard let model = msg.model, let detail = msg.tokenUsage else { continue }
             usage[model, default: TokenDetail()] += detail
+        }
+        for event in events {
+            usage[event.model, default: TokenDetail()] += event.tokens
         }
         return usage
     }

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from cc_stats.codex_files import read_heads
 from cc_stats.parser import (
     Session,
     agy_projects,
+    claude_project_path,
     find_agy_sessions,
     find_cursor_sessions,
     find_codex_sessions,
@@ -81,7 +84,7 @@ def _default_cursor_user_dir() -> Path:
 
 def _env_path(name: str, default: Path) -> Path:
     raw = os.environ.get(name, "").strip()
-    return Path(raw).expanduser() if raw else default
+    return Path(os.path.abspath(Path(raw).expanduser())) if raw else default
 
 
 def normalize_source(source: SourceKind | str | None) -> SourceKind:
@@ -158,30 +161,22 @@ def collect_session_files_by_keyword(
 
 def list_projects(source: SourceKind | str | None = None) -> list[SourceProject]:
     groups: dict[tuple[SourceKind, str], _ProjectGroup] = {}
-    for path in collect_session_files(source=source):
-        try:
-            sessions = parse_sessions(path)
-        except (OSError, ValueError):
+    for path, kind, project_path in session_projects(source):
+        if kind == SourceKind.AGY and _is_empty_session(path):
             continue
-        for session in sessions:
-            kind = normalize_source(session.source)
-            key = _project_key(path, session, kind)
-            display_name = session.project_path or key
-            last_modified = _mtime(path)
-            group_key = (kind, key)
-            if group_key not in groups:
-                groups[group_key] = _ProjectGroup(
-                    source=kind,
-                    key=key,
-                    display_name=display_name,
-                    session_count=0,
-                    last_modified=last_modified,
-                )
-            group = groups[group_key]
-            group.session_count += 1
-            group.last_modified = max(group.last_modified, last_modified)
-            if session.project_path:
-                group.display_name = session.project_path
+        key = _project_key(path, project_path, kind)
+        last_modified = _mtime(path)
+        group = groups.setdefault((kind, key), _ProjectGroup(
+            source=kind,
+            key=key,
+            display_name=project_path or key,
+            session_count=0,
+            last_modified=last_modified,
+        ))
+        group.session_count += 1
+        group.last_modified = max(group.last_modified, last_modified)
+        if project_path:
+            group.display_name = project_path
 
     return [
         SourceProject(
@@ -196,6 +191,35 @@ def list_projects(source: SourceKind | str | None = None) -> list[SourceProject]
             key=lambda group: (group.source.value, group.display_name.lower(), group.key),
         )
     ]
+
+
+def session_projects(source: SourceKind | str | None = None) -> Iterator[tuple[Path, SourceKind, str]]:
+    """每个会话是哪个项目的，认不出的是空的。只看开头就知道的不读完：归档有几千个，对话有几个 GB。"""
+    for kind in active_sources(source):
+        files = collect_session_files(source=kind)
+        if kind == SourceKind.CODEX:
+            yield from ((path, kind, head.project) for path, head in read_heads(files).items())
+            continue
+        if kind == SourceKind.AGY:
+            known = agy_projects(agy_home())
+            yield from ((path, kind, known.get(_agy_id(path), "")) for path in files)
+            continue
+        for path in files:
+            try:
+                if kind == SourceKind.CLAUDE:
+                    projects = [claude_project_path(path)]
+                else:
+                    projects = [session.project_path for session in parse_sessions(path)]
+            except Exception:  # 外部文件坏成什么样都有可能，坏一个不能让整个列表打不开
+                continue
+            yield from ((path, kind, project) for project in projects)
+
+
+def _is_empty_session(path: Path) -> bool:
+    try:
+        return not parse_sessions(path)
+    except Exception:
+        return True
 
 
 def parse_file(path: Path) -> Session:
@@ -249,7 +273,11 @@ def _collect_agy_files(project_dir: Path | None = None, keyword: str | None = No
     else:
         needle = keyword.lower() if keyword else ""
         matching_ids = {cid for cid, project in projects.items() if needle in project.lower()}
-    return [path for path in files if path.parents[2].name in matching_ids]
+    return [path for path in files if _agy_id(path) in matching_ids]
+
+
+def _agy_id(path: Path) -> str:
+    return path.parents[2].name
 
 
 def _find_cursor_sessions_by_keyword(keyword: str) -> list[Path]:
@@ -270,11 +298,11 @@ def _find_cursor_sessions_by_keyword(keyword: str) -> list[Path]:
     return []
 
 
-def _project_key(path: Path, session: Session, source: SourceKind) -> str:
+def _project_key(path: Path, project_path: str, source: SourceKind) -> str:
     if source == SourceKind.CLAUDE:
         return path.parent.name
-    if session.project_path:
-        return session.project_path
+    if project_path:
+        return project_path
     if source == SourceKind.AGY:
         return AGY_DISPLAY_NAME
     return str(path.parent)

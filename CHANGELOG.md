@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.3.0] - 2026-12-25
+
+**Your totals will change after this update.** Earlier versions read only part of the Codex history and priced newer models with an outdated table. Nothing was recalculated by an online service: the same local logs are now read completely and priced correctly.
+
+### Which numbers change, and why
+- **Codex sessions, tokens, cost, and active time go up, often by a lot.** Codex compresses older sessions to `.jsonl.zst` and moves some to `archived_sessions/`. Earlier versions read only uncompressed files under `sessions/`. The CLI, reports, webhooks, web dashboard, and macOS app now read both folders and both formats. A session present in both formats counts once.
+- **Some Codex sessions show fewer tokens than before.** Forked sessions and sub-agents copy their parent's usage records. Copied records now count once, in the session where they first appeared.
+- **Codex usage lands on the day it happened.** A session spanning several days no longer puts all of its tokens on one day.
+- **Codex usage goes to the model that produced it.** Changing the model in the middle of a turn takes effect from the next turn.
+- **Costs change for GPT-5.6, GPT-6, and newer Claude models.** Prices were checked against vendor pages on 2026-12-24. Names such as `terra`, `luna`, and `mini` are no longer priced as their larger siblings, and dated names are recognized. Models that only exist in old sessions keep their previous price.
+- **Commit counts from `--git` and the dashboards can go down slightly.** A commit whose message ended in a long line could be counted twice.
+- **The macOS month view covers the whole month.** It could miss sessions last written more than two weeks ago.
+- **The macOS app no longer counts an active session twice.** This could happen when the panel was opened while a session was still being written.
+
+Costs still use standard rates. Long-context surcharges, one-hour cache writes, and fast mode are not included, so they can be lower than the total on `--receipt`.
+
+### Added
+- Add `cc-stats --receipt [YEAR]`: turn a year of token usage from Codex, Claude Code, and Antigravity into eight receipt cards in one offline HTML file, with PNG export. Pick one tool with `--source`, or a different location with `--output`.
+- Say how many compressed records could not be read when neither Python 3.14+ nor the `zstd` command is available (the macOS app needs the `zstd` command), instead of silently leaving them out.
+- Accept a `.jsonl.zst` file as a direct argument to `cc-stats`.
+
+### Performance
+- Read large histories in a few worker processes, and read only the beginning of a Codex file to learn which project it belongs to.
+- Run `git log` once per repository instead of once per session.
+- The macOS app remembers finished Codex archives, so they are decoded only once. The cache is in `~/Library/Caches/<app id>/codex-archives-1`; it holds statistics, project paths, and edited file names, not conversation text or commands, and can be deleted at any time.
+- The default `cc-stats` command does more work than before when there are thousands of Codex archives, because it has to check which of them belong to the current project.
+
+### Fixed
+- Keep the macOS project filter during automatic refresh for Codex sessions, and keep line counts of Codex edits.
+- Keep one price table for all Python commands, with a test that compares it to the macOS app.
+- Skip a malformed session file when listing or filtering projects instead of failing the whole request.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

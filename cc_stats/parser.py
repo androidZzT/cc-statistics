@@ -5,13 +5,19 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+from .batches import map_files
+from .codex_files import read_heads, readable_rollouts, rollout_name
+from .codex_records import iter_codex_records, usage_key
+from .receipt.records import token_count
 
 
 @dataclass
@@ -36,6 +42,7 @@ class Message:
     message_id: str = ""  # API message ID，用于流式去重
     tool_results: dict[str, bool] = field(default_factory=dict)
     # tool_use_id -> is_error, 从 tool_result 块中提取
+    is_usage_only: bool = False  # 只记了一次用量，不是一条消息：算 token，不算活动时间
 
 
 @dataclass
@@ -139,6 +146,20 @@ def parse_jsonl(path: Path) -> Session:
         file_path=path,
         messages=messages,
     )
+
+
+def claude_project_path(path: Path) -> str:
+    """会话属于哪个项目，读到第一个 cwd 就停；和 parse_jsonl 认出来的一样，不用读完整段对话。"""
+    for source in (path, *_subagent_files_for_parent(path)):
+        with open(source, encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict) and record.get("type") in ("user", "assistant") and record.get("cwd"):
+                    return record["cwd"]
+    return ""
 
 
 def _usage_score(usage: dict[str, Any]) -> tuple[int, int]:
@@ -396,16 +417,6 @@ def _to_int(value: Any) -> int:
     return 0
 
 
-def _merge_usage(dst: dict[str, Any], src: dict[str, Any]) -> None:
-    for key in (
-        "input_tokens",
-        "output_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-    ):
-        dst[key] = _to_int(dst.get(key, 0)) + _to_int(src.get(key, 0))
-
-
 def _extract_codex_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -483,30 +494,24 @@ def _parse_codex_tool_input(tool_name: str, raw_args: Any) -> dict[str, Any]:
     return {}
 
 
-def _extract_codex_token_usage(payload: dict[str, Any]) -> dict[str, Any]:
-    info = payload.get("info")
-    if not isinstance(info, dict):
-        return {}
-
+def _extract_codex_token_usage(info: dict[str, Any]) -> dict[str, Any]:
     usage = info.get("last_token_usage")
     if not isinstance(usage, dict):
         return {}
 
-    raw_input = _to_int(usage.get("input_tokens", 0))
-    cached = _to_int(usage.get("cached_input_tokens", 0))
-    output = _to_int(usage.get("output_tokens", 0))
-
-    if raw_input <= 0 and cached <= 0 and output <= 0:
-        return {}
-
-    # Codex 的 input_tokens 包含 cached_input_tokens，转换为 cc-stats 统一口径：
+    # Codex 的 input_tokens 包含缓存读和缓存写，转换为 cc-stats 统一口径：
     # total = input + output + cache_read + cache_creation
-    input_tokens = max(raw_input - cached, 0)
+    prompt = token_count(usage.get("input_tokens"))
+    cached = min(token_count(usage.get("cached_input_tokens")), prompt)
+    written = min(token_count(usage.get("cache_write_input_tokens")), prompt - cached)
+    output = token_count(usage.get("output_tokens"))
+    if not prompt and not output:
+        return {}
     return {
-        "input_tokens": input_tokens,
+        "input_tokens": prompt - cached - written,
         "output_tokens": output,
         "cache_read_input_tokens": cached,
-        "cache_creation_input_tokens": 0,
+        "cache_creation_input_tokens": written,
     }
 
 
@@ -533,15 +538,20 @@ def _extract_codex_model(payload: dict[str, Any]) -> str:
     return ""
 
 
-def parse_codex_jsonl(path: Path) -> Session:
-    """解析 Codex rollout JSONL 会话文件"""
-    session_id = path.stem
+def parse_codex_jsonl(path: Path, *, on_damage: Callable[[], None] | None = None) -> Session:
+    """解析 Codex rollout 会话文件，.jsonl 和 .jsonl.zst 都行。
+
+    每次用量单独是一条 is_usage_only 消息，message_id 是跨文件也认得出的标识。
+    on_damage: 文件读到一半坏了时调用，已经读出来的部分照常返回；不给就报错。
+    """
+    session_id = rollout_name(path)
     project_path = ""
+    seen_meta = False
+    seen_turn = False
     messages: list[Message] = []
-    assistant_indices: list[int] = []
     seen_user: set[tuple[str, str]] = set()
     seen_assistant: set[tuple[str, str]] = set()
-    last_total_tokens: int | None = None
+    seen_usage: set[str] = set()
     latest_model = ""
     observed_models: list[str] = []
 
@@ -553,197 +563,177 @@ def parse_codex_jsonl(path: Path) -> Session:
         if model not in observed_models:
             observed_models.append(model)
 
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    for obj in iter_codex_records(path, on_damage):
+        timestamp = obj.get("timestamp", "")
+        if not isinstance(timestamp, (str, int, float)):
+            timestamp = ""
+        obj_type = obj.get("type", "")
+        payload = obj.get("payload", {})
+        if not isinstance(payload, dict):
+            payload = {}
 
-            timestamp = obj.get("timestamp", "")
-            obj_type = obj.get("type", "")
-            payload = obj.get("payload", {})
-            if not isinstance(payload, dict):
-                payload = {}
+        if obj_type == "session_meta":
+            if seen_meta:
+                continue  # 分叉出来的会话，第二条是从父会话抄来的
+            seen_meta = True
+            meta_sid = payload.get("id")
+            if isinstance(meta_sid, str) and meta_sid:
+                session_id = meta_sid
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                project_path = cwd
+            model = _extract_codex_model(payload)
+            if model:
+                remember_model(model)
+            continue
 
-            if obj_type == "session_meta":
-                meta_sid = payload.get("id")
-                if isinstance(meta_sid, str) and meta_sid:
-                    session_id = meta_sid
-                cwd = payload.get("cwd")
-                if isinstance(cwd, str) and cwd:
-                    project_path = cwd
+        if obj_type == "turn_context":
+            model = _extract_codex_model(payload)
+            if model:
+                seen_turn = True
+                remember_model(model)
+            continue
+
+        if obj_type == "event_msg":
+            ev_type = payload.get("type", "")
+
+            if ev_type == "thread_settings_applied":
+                # 中途换模型从下一轮才生效，这一轮剩下的调用还是原来的模型
                 model = _extract_codex_model(payload)
-                if model:
+                if model and not seen_turn:
                     remember_model(model)
                 continue
 
-            if obj_type == "turn_context":
-                model = _extract_codex_model(payload)
-                if model:
-                    remember_model(model)
-                continue
-
-            if obj_type == "event_msg":
-                ev_type = payload.get("type", "")
-
-                if ev_type == "thread_settings_applied":
-                    model = _extract_codex_model(payload)
-                    if model:
-                        remember_model(model)
+            if ev_type == "user_message":
+                text = payload.get("message", "")
+                if not isinstance(text, str):
                     continue
+                key = (timestamp, text)
+                if key in seen_user:
+                    continue
+                seen_user.add(key)
+                messages.append(Message(
+                    role="user",
+                    timestamp=timestamp,
+                    content=text,
+                    session_id=session_id,
+                ))
+                continue
 
-                if ev_type == "user_message":
-                    text = payload.get("message", "")
-                    if not isinstance(text, str):
+            if ev_type == "agent_message":
+                text = payload.get("message", "")
+                if not isinstance(text, str):
+                    continue
+                key = (timestamp, text)
+                if key in seen_assistant:
+                    continue
+                seen_assistant.add(key)
+                messages.append(Message(
+                    role="assistant",
+                    timestamp=timestamp,
+                    content=text,
+                    model=latest_model or None,
+                    session_id=session_id,
+                ))
+                continue
+
+            if ev_type == "token_count":
+                info = payload.get("info")
+                usage = _extract_codex_token_usage(info) if isinstance(info, dict) else {}
+                if not usage:
+                    continue
+                key = usage_key(info, timestamp)
+                if key in seen_usage:
+                    continue
+                seen_usage.add(key)
+                messages.append(Message(
+                    role="assistant",
+                    timestamp=timestamp,
+                    content="",
+                    usage=usage,
+                    model=latest_model or None,
+                    session_id=session_id,
+                    is_meta=True,
+                    message_id=key,
+                    is_usage_only=True,
+                ))
+                continue
+
+        if obj_type == "response_item":
+            item_type = payload.get("type", "")
+
+            if item_type == "function_call":
+                raw_name = payload.get("name", "")
+                if not isinstance(raw_name, str) or not raw_name:
+                    continue
+                mapped_name = _CODEX_TOOL_MAP.get(raw_name, raw_name)
+                args = payload.get("arguments")
+                tc = ToolCall(
+                    name=mapped_name,
+                    input=_parse_codex_tool_input(raw_name, args),
+                    timestamp=timestamp,
+                    tool_use_id=str(payload.get("call_id", "")),
+                )
+                messages.append(Message(
+                    role="assistant",
+                    timestamp=timestamp,
+                    content="",
+                    model=latest_model or None,
+                    tool_calls=[tc],
+                    session_id=session_id,
+                ))
+                continue
+
+            if item_type == "web_search_call":
+                action = payload.get("action", {})
+                tc = ToolCall(
+                    name="WebSearch",
+                    input=action if isinstance(action, dict) else {},
+                    timestamp=timestamp,
+                )
+                messages.append(Message(
+                    role="assistant",
+                    timestamp=timestamp,
+                    content="",
+                    model=latest_model or None,
+                    tool_calls=[tc],
+                    session_id=session_id,
+                ))
+                continue
+
+            if item_type == "message":
+                model = _extract_codex_model(payload)
+                if model:
+                    remember_model(model)
+                role = payload.get("role", "")
+                content = _extract_codex_text(payload.get("content"))
+                if not content:
+                    continue
+                if role == "user":
+                    if _is_codex_meta_user_text(content):
                         continue
-                    key = (timestamp, text)
+                    key = (timestamp, content)
                     if key in seen_user:
                         continue
                     seen_user.add(key)
                     messages.append(Message(
                         role="user",
                         timestamp=timestamp,
-                        content=text,
+                        content=content,
                         session_id=session_id,
                     ))
-                    continue
-
-                if ev_type == "agent_message":
-                    text = payload.get("message", "")
-                    if not isinstance(text, str):
-                        continue
-                    key = (timestamp, text)
+                elif role == "assistant":
+                    key = (timestamp, content)
                     if key in seen_assistant:
                         continue
                     seen_assistant.add(key)
                     messages.append(Message(
                         role="assistant",
                         timestamp=timestamp,
-                        content=text,
+                        content=content,
                         model=latest_model or None,
                         session_id=session_id,
                     ))
-                    assistant_indices.append(len(messages) - 1)
-                    continue
-
-                if ev_type == "token_count":
-                    info = payload.get("info", {})
-                    if isinstance(info, dict):
-                        totals = info.get("total_token_usage", {})
-                        if isinstance(totals, dict):
-                            total_tokens = _to_int(totals.get("total_tokens", 0))
-                            if (
-                                total_tokens > 0
-                                and last_total_tokens is not None
-                                and total_tokens == last_total_tokens
-                            ):
-                                continue
-                            if total_tokens > 0:
-                                last_total_tokens = total_tokens
-
-                    usage = _extract_codex_token_usage(payload)
-                    if not usage:
-                        continue
-                    if assistant_indices:
-                        last_msg = messages[assistant_indices[-1]]
-                        _merge_usage(last_msg.usage, usage)
-                        if not last_msg.model and latest_model:
-                            last_msg.model = latest_model
-                    else:
-                        messages.append(Message(
-                            role="assistant",
-                            timestamp=timestamp,
-                            content="",
-                            usage=usage,
-                            model=latest_model or None,
-                            session_id=session_id,
-                            is_meta=True,
-                        ))
-                        assistant_indices.append(len(messages) - 1)
-                    continue
-
-            if obj_type == "response_item":
-                item_type = payload.get("type", "")
-
-                if item_type == "function_call":
-                    raw_name = payload.get("name", "")
-                    if not isinstance(raw_name, str) or not raw_name:
-                        continue
-                    mapped_name = _CODEX_TOOL_MAP.get(raw_name, raw_name)
-                    args = payload.get("arguments")
-                    tc = ToolCall(
-                        name=mapped_name,
-                        input=_parse_codex_tool_input(raw_name, args),
-                        timestamp=timestamp,
-                        tool_use_id=str(payload.get("call_id", "")),
-                    )
-                    messages.append(Message(
-                        role="assistant",
-                        timestamp=timestamp,
-                        content="",
-                        model=latest_model or None,
-                        tool_calls=[tc],
-                        session_id=session_id,
-                    ))
-                    assistant_indices.append(len(messages) - 1)
-                    continue
-
-                if item_type == "web_search_call":
-                    action = payload.get("action", {})
-                    tc = ToolCall(
-                        name="WebSearch",
-                        input=action if isinstance(action, dict) else {},
-                        timestamp=timestamp,
-                    )
-                    messages.append(Message(
-                        role="assistant",
-                        timestamp=timestamp,
-                        content="",
-                        model=latest_model or None,
-                        tool_calls=[tc],
-                        session_id=session_id,
-                    ))
-                    assistant_indices.append(len(messages) - 1)
-                    continue
-
-                if item_type == "message":
-                    model = _extract_codex_model(payload)
-                    if model:
-                        remember_model(model)
-                    role = payload.get("role", "")
-                    content = _extract_codex_text(payload.get("content"))
-                    if not content:
-                        continue
-                    if role == "user":
-                        if _is_codex_meta_user_text(content):
-                            continue
-                        key = (timestamp, content)
-                        if key in seen_user:
-                            continue
-                        seen_user.add(key)
-                        messages.append(Message(
-                            role="user",
-                            timestamp=timestamp,
-                            content=content,
-                            session_id=session_id,
-                        ))
-                    elif role == "assistant":
-                        key = (timestamp, content)
-                        if key in seen_assistant:
-                            continue
-                        seen_assistant.add(key)
-                        messages.append(Message(
-                            role="assistant",
-                            timestamp=timestamp,
-                            content=content,
-                            model=latest_model or None,
-                            session_id=session_id,
-                        ))
-                        assistant_indices.append(len(messages) - 1)
 
     if len(observed_models) == 1:
         fallback_model = observed_models[0]
@@ -765,12 +755,14 @@ def parse_codex_jsonl(path: Path) -> Session:
 
 
 def _looks_like_codex_jsonl(path: Path) -> bool:
+    if path.name.endswith(".jsonl.zst"):  # 只有 Codex 会压缩记录
+        return True
     if path.suffix != ".jsonl":
         return False
 
     if (
         path.name.startswith("rollout-")
-        and "sessions" in path.parts
+        and ("sessions" in path.parts or "archived_sessions" in path.parts)
         and ".codex" in path.parts
     ):
         return True
@@ -797,52 +789,20 @@ def _looks_like_codex_jsonl(path: Path) -> bool:
     return False
 
 
-def _read_codex_session_meta(path: Path) -> dict[str, Any]:
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if obj.get("type") == "session_meta":
-                    payload = obj.get("payload", {})
-                    return payload if isinstance(payload, dict) else {}
-    except OSError:
-        return {}
-    return {}
-
-
 def find_codex_sessions(
     project_dir: Path | None = None,
     *,
     codex_home_dir: Path | None = None,
 ) -> list[Path]:
-    """查找 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl 会话文件"""
-    codex_home = codex_home_dir or _home_dir() / ".codex"
-    base = codex_home / "sessions"
-    if not base.exists():
-        return []
-
-    all_files = sorted(base.glob("*/*/*/rollout-*.jsonl"))
+    """查找 ~/.codex 的 sessions 和 archived_sessions 里的会话文件，压缩过的也算"""
+    all_files = readable_rollouts(codex_home_dir or _home_dir() / ".codex")
     if project_dir is None:
         return all_files
 
     target = _normalized_project_path(project_dir)
-
-    results: list[Path] = []
-    for path in all_files:
-        meta = _read_codex_session_meta(path)
-        cwd = meta.get("cwd", "")
-        if not isinstance(cwd, str) or not cwd:
-            continue
-        normalized = _normalized_project_path(cwd)
-        if normalized == target:
-            results.append(path)
-    return results
+    projects = {path: head.project for path, head in read_heads(all_files).items() if head.project}
+    matching = {cwd for cwd in set(projects.values()) if _normalized_project_path(cwd) == target}
+    return [path for path in all_files if projects.get(path) in matching]
 
 
 def find_codex_sessions_by_keyword(
@@ -851,41 +811,29 @@ def find_codex_sessions_by_keyword(
     codex_home_dir: Path | None = None,
 ) -> list[Path]:
     """按关键词搜索 Codex 会话（路径/cwd/用户消息内容）"""
-    keyword_lower = keyword.lower()
-    results: list[Path] = []
+    needle = keyword.lower()
+    files = find_codex_sessions(codex_home_dir=codex_home_dir)
+    heads = read_heads(files)
+    matched = {path for path in files if needle in str(path).lower() or needle in heads[path].project.lower()}
+    others = [path for path in files if path not in matched]
+    matched.update(path for path, found in map_files(partial(_codex_user_said, needle), others) if found)
+    return [path for path in files if path in matched]
 
-    for path in find_codex_sessions(codex_home_dir=codex_home_dir):
-        if keyword_lower in str(path).lower():
-            results.append(path)
+
+def _codex_user_said(needle: str, path: Path) -> bool:
+    for record in iter_codex_records(path, on_damage=lambda: None):
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
             continue
-
-        meta = _read_codex_session_meta(path)
-        cwd = meta.get("cwd", "")
-        if isinstance(cwd, str) and cwd and keyword_lower in cwd.lower():
-            results.append(path)
+        if payload.get("type") == "user_message":
+            text = payload.get("message")
+        elif payload.get("type") == "message" and payload.get("role") == "user":
+            text = _extract_codex_text(payload.get("content"))
+        else:
             continue
-
-        try:
-            with open(path, encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if obj.get("type") != "event_msg":
-                        continue
-                    payload = obj.get("payload", {})
-                    if not isinstance(payload, dict):
-                        continue
-                    if payload.get("type") == "user_message":
-                        msg = payload.get("message", "")
-                        if isinstance(msg, str) and keyword_lower in msg.lower():
-                            results.append(path)
-                            break
-        except OSError:
-            continue
-
-    return results
+        if isinstance(text, str) and needle in text.lower() and not _is_codex_meta_user_text(text):
+            return True
+    return False
 
 
 # ── Gemini CLI 解析 ──────────────────────────────────────────

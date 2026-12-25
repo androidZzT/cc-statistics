@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .analyzer import SessionStats, TokenUsage, analyze_session, merge_stats
+from .analyzer import SessionStats, TokenUsage, attach_git_stats, merge_stats
 from .pricing import (
     Pricing,
     estimate_cost_from_token_by_model,
     match_model_pricing,
 )
-from .sources import AGY_DISPLAY_NAME, SourceKind, collect_session_files, parse_file
+from .session_stats import gap_notes, load_session_stats
+from .sources import AGY_DISPLAY_NAME, SourceKind, collect_session_files
 
 
 def _match_pricing(model: str) -> Pricing:
@@ -82,6 +84,10 @@ def _daily_token_and_cost(
     return day_usage, day_cost
 
 
+def _ended_before(stats: SessionStats, moment: datetime) -> bool:
+    return stats.end_time is not None and stats.end_time < moment
+
+
 def generate_report(period: str = "week", *, source: SourceKind | None = None) -> str:
     """生成周报或月报 Markdown
 
@@ -110,24 +116,19 @@ def generate_report(period: str = "week", *, source: SourceKind | None = None) -
     all_stats: list[SessionStats] = []
     daily: dict[str, list[SessionStats]] = defaultdict(list)
 
-    for f in session_files:
-        try:
-            session = parse_file(f)
-            if session.source == SourceKind.AGY.value and not session.messages:
-                continue
-            stats = analyze_session(session)
-            if stats.end_time and stats.end_time < since:
-                continue
-            all_stats.append(stats)
-            # 按 token_by_date 归日：跨日 session 的数据分配到各自然日
-            for day_key in stats.token_by_date:
-                daily[day_key].append(stats)
-            # 没有 token 数据时，回退到 start_time 归日
-            if not stats.token_by_date and stats.start_time:
-                day_key = stats.start_time.astimezone().strftime("%Y-%m-%d")
-                daily[day_key].append(stats)
-        except Exception:
-            continue
+    prev_since = since - timedelta(days=days)
+    load = load_session_stats(session_files, since=prev_since)
+    for note in gap_notes(source, load.damaged):
+        print(f"⚠️  {note}", file=sys.stderr)
+    for stats in attach_git_stats([item.stats for item in load.items if not _ended_before(item.stats, since)]):
+        all_stats.append(stats)
+        # 按 token_by_date 归日：跨日 session 的数据分配到各自然日
+        for day_key in stats.token_by_date:
+            daily[day_key].append(stats)
+        # 没有 token 数据时，回退到 start_time 归日
+        if not stats.token_by_date and stats.start_time:
+            day_key = stats.start_time.astimezone().strftime("%Y-%m-%d")
+            daily[day_key].append(stats)
 
     if not all_stats:
         return f"# {platform} {title} ({start_str} ~ {end_str})\n\n> 该时段无会话数据。\n"
@@ -257,16 +258,10 @@ def generate_report(period: str = "week", *, source: SourceKind | None = None) -
             lines.append(f"| {proj_name} | {len(stats_list)} | {pm.user_message_count} | {_fmt_cost(pc)} |")
 
     # 对比上一周期
-    prev_since = since - timedelta(days=days)
-    prev_stats: list[SessionStats] = []
-    for f in session_files:
-        try:
-            session = parse_file(f)
-            stats_item = analyze_session(session)
-            if stats_item.end_time and prev_since <= stats_item.end_time < since:
-                prev_stats.append(stats_item)
-        except Exception:
-            continue
+    prev_stats = [
+        item.stats for item in load.items
+        if item.stats.end_time and prev_since <= item.stats.end_time < since
+    ]
 
     if prev_stats:
         prev_merged = merge_stats(prev_stats) if len(prev_stats) > 1 else prev_stats[0]

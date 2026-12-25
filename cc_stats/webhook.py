@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 
-from .analyzer import SessionStats, analyze_session, merge_stats
+from .analyzer import SessionStats, attach_git_stats, merge_stats
 from .pricing import estimate_cost_from_token_by_model
-from .sources import SourceKind, collect_session_files, parse_file
+from .session_stats import gap_notes, load_session_stats
+from .sources import SourceKind, collect_session_files
 
 
 def _collect_today_stats(source: SourceKind | None = None) -> SessionStats | None:
@@ -19,27 +21,20 @@ def _collect_today_stats(source: SourceKind | None = None) -> SessionStats | Non
     落在今天，该 session 就会被纳入统计。
     """
     today_key = datetime.now().strftime("%Y-%m-%d")
-    all_files = collect_session_files(source=source)
-    today_stats = []
+    local_midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    utc_midnight = datetime.now(tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    load = load_session_stats(
+        collect_session_files(source=source), since=min(local_midnight, utc_midnight))
+    for note in gap_notes(source, load.damaged):
+        print(f"⚠️  {note}", file=sys.stderr)
 
-    for f in all_files:
-        try:
-            session = parse_file(f)
-            stats = analyze_session(session)
-            # 按消息时间戳归日：token_by_date 包含今天的 key
-            has_today_tokens = today_key in stats.token_by_date
-            # 回退：无 token_by_date 时，按 end_time 判断
-            if not has_today_tokens and not stats.token_by_date:
-                today_start = datetime.now(tz=timezone.utc).replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                )
-                has_today_tokens = (
-                    stats.end_time is not None and stats.end_time >= today_start
-                )
-            if has_today_tokens:
-                today_stats.append(stats)
-        except Exception:
-            continue
+    def is_today(stats: SessionStats) -> bool:
+        if stats.token_by_date:
+            return today_key in stats.token_by_date
+        # 回退：无 token_by_date 时，按 end_time 判断
+        return stats.end_time is not None and stats.end_time >= utc_midnight
+
+    today_stats = attach_git_stats([item.stats for item in load.items if is_today(item.stats)])
 
     if not today_stats:
         return None

@@ -24,9 +24,11 @@ from cc_stats.analyzer import (
     compute_cache_stats,
     merge_stats,
 )
+from cc_stats.codex_stats import ReadingCache
 from cc_stats.pricing import match_model_pricing
-from cc_stats.parser import agy_metadata_files, agy_projects, agy_transcript_home
-from cc_stats.sources import AGY_DISPLAY_NAME, collect_session_files, list_projects, parse_file, parse_sessions
+from cc_stats.parser import agy_metadata_files, agy_transcript_home
+from cc_stats.session_stats import load_session_stats, unread_archive_count
+from cc_stats.sources import AGY_DISPLAY_NAME, collect_session_files, list_projects, parse_file, parse_sessions, session_projects
 
 _web_dir = os.path.join(os.path.dirname(__file__), "web")
 
@@ -58,6 +60,8 @@ _ANALYZED_CACHE_LOCK = threading.Lock()
 _PROJECTS_CACHE_LOCK = threading.Lock()
 _ANALYZED_CACHE: dict[tuple[str, str], _AnalyzedCacheEntry] = {}
 _PROJECTS_CACHE: dict[str, _ProjectsCacheEntry] = {}
+# Codex 归档写完就不变，读过的记着；别的项目、别的时间段再问不用重读
+_CODEX_READINGS: ReadingCache = {}
 
 
 def _session_files_signature(files: list[Path]) -> tuple[tuple[str, int | None, int | None], ...]:
@@ -349,25 +353,12 @@ def _get_projects(source: str | None = None):
 
 def _collect_session_files(project_dir_name=None, source: str | None = None):
     """Collect session files from the shared source registry."""
-    files = collect_session_files(source=source)
     if not project_dir_name:
-        return files
-
-    filtered = []
-    for f in files:
-        if (agy_home := agy_transcript_home(f)) is not None:
-            project = agy_projects(agy_home).get(f.parents[2].name, AGY_DISPLAY_NAME)
-            if project == project_dir_name:
-                filtered.append(f)
-            continue
-        try:
-            sessions = _parse_sessions_from_file(f)
-        except Exception:
-            continue
-        if any(_session_matches_project(session, f, project_dir_name) for session in sessions):
-            filtered.append(f)
-            continue
-    return filtered
+        return collect_session_files(source=source)
+    return list(dict.fromkeys(
+        path for path, kind, project in session_projects(source)
+        if _matches_project(kind.value, project, path, project_dir_name)
+    ))
 
 
 def _parse_session_file(f):
@@ -397,14 +388,14 @@ def _filter_files_by_mtime(files: list, since_dt: datetime | None):
     return filtered
 
 
-def _session_matches_project(session, path, project_dir_name) -> bool:
+def _matches_project(source: str, project_path: str, path: Path, project_dir_name) -> bool:
     if not project_dir_name:
         return True
-    if session.project_path == project_dir_name:
+    if project_path == project_dir_name:
         return True
-    if session.source == "agy" and not session.project_path:
+    if source == "agy" and not project_path:
         return project_dir_name == AGY_DISPLAY_NAME
-    return session.source == "claude" and path.parent.name == project_dir_name
+    return source == "claude" and path.parent.name == project_dir_name
 
 
 def _analyze_session_files(
@@ -412,20 +403,13 @@ def _analyze_session_files(
     since_dt: datetime | None = None,
     project_dir_name=None,
 ) -> list[SessionStats]:
-    all_stats = []
-    for f in files:
-        try:
-            sessions = _parse_sessions_from_file(f)
-            for session in sessions:
-                if not _session_matches_project(session, f, project_dir_name):
-                    continue
-                stats = analyze_session(session, include_git=False)
-                if since_dt and stats.end_time and stats.end_time < since_dt:
-                    continue
-                all_stats.append(stats)
-        except Exception:
-            continue
-    return all_stats
+    load = load_session_stats(
+        files, parse=_parse_sessions_from_file, analyze=analyze_session, cache=_CODEX_READINGS)
+    return [
+        stats for path, source, stats in load.items
+        if _matches_project(source, stats.project_path, path, project_dir_name)
+        and not (since_dt and stats.end_time and stats.end_time < since_dt)
+    ]
 
 
 def _get_cached_analyzed_stats(
@@ -740,6 +724,7 @@ def _get_dashboard_payload(
             "stats": {"error": "No sessions found"},
             "daily_stats": [],
             "skills": [],
+            "unread_archives": unread_archive_count(source),
         }
 
     since_dt = None
@@ -790,6 +775,7 @@ def _get_dashboard_payload(
             since_date=period_range.since_date if period_range else None,
             until_date=period_range.until_date if period_range else None,
         ),
+        "unread_archives": unread_archive_count(source),
     }
 
 

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+{{marker}}
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{year}} Token 账单小票</title>
+<style>
+{{style}}</style>
+</head>
+<body>
+<header>
+<h1>{{year}} Token 账单小票</h1>
+<p id="status" role="status">正在打印</p>
+<button id="save-all" type="button" disabled>8 张全部存下</button>
+</header>
+<main><ol id="sheets"></ol></main>
+<footer>由 <a href="https://github.com/androidZzT/cc-statistics" rel="noreferrer">cc-statistics</a> 生成</footer>
+<noscript>打开浏览器的 JavaScript 才能看到小票。</noscript>
+<script id="receipt-data" type="application/json">{{data}}</script>
+<script>
+'use strict';
+{{script}}</script>
+</body>
+</html>
